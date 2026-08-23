@@ -4,6 +4,7 @@ import json
 import re
 import uuid
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from core.models.character import (
@@ -15,6 +16,7 @@ from core.models.character import (
 from core.models.ir import ScriptArtifact, ScriptSegment
 from core.models.source import SourceSpan
 from core.models.voice import VoiceAssignment, VoiceAssignmentArtifact
+from core.pipeline.chunking import load_manifested_source_text, refresh_chunking_snapshot
 from core.pipeline.script_artifact_selection import preferred_script_artifact_paths
 from core.pipeline.script_assembly import COMPLETE_SCRIPT_CHUNK_ID
 from core.pipeline.voice_assignment import (
@@ -23,6 +25,7 @@ from core.pipeline.voice_assignment import (
 )
 from core.validation.script_integrity import (
     normalize_content_text,
+    sha256_text,
     validate_script_segments,
 )
 from storage.json_store import write_json
@@ -656,6 +659,45 @@ def apply_script_content_edits(
     return artifact
 
 
+def repair_script_source_spans(
+    project_id: str,
+    *,
+    chunk_id: str | None = None,
+    workspace_root: str | Path = "data/interim",
+) -> ScriptArtifact:
+    """Refresh the source snapshot and remap the current script's source spans."""
+    workspace = Workspace(project_id, root=workspace_root)
+    artifact_path = _select_script_artifact_path(workspace, chunk_id)
+    artifact = _read_script_artifact(artifact_path)
+    previous_source_text = _snapshot_text_for_script_artifact(workspace, artifact)
+
+    refreshed = refresh_chunking_snapshot(
+        project_id,
+        workspace_root=workspace_root,
+    )
+    source_text = _source_text_for_script_artifact(workspace, artifact)
+    remapped_segments = _remap_source_spans(
+        artifact.segments,
+        previous_source_text,
+        source_text,
+    )
+    repaired_segments = _rebuild_source_spans_if_reconstructs(
+        remapped_segments,
+        source_text,
+    )
+    artifact_update: dict[str, object] = {
+        "chunk_sha256": sha256_text(source_text),
+        "segments": repaired_segments,
+    }
+    if artifact.chunk_id == COMPLETE_SCRIPT_CHUNK_ID:
+        artifact_update["processed_chunk_count"] = len(refreshed.chunks)
+    artifact = artifact.model_copy(update=artifact_update)
+    write_json(artifact_path, artifact)
+    _write_script_validation_report(workspace, artifact)
+    _refresh_voice_assignments(workspace, {})
+    return artifact
+
+
 def _apply_content_edits_to_artifact(
     workspace: Workspace,
     artifact: ScriptArtifact,
@@ -768,6 +810,75 @@ def _rebuild_source_spans_if_reconstructs(
     return output
 
 
+def _remap_source_spans(
+    segments: list[ScriptSegment],
+    previous_source_text: str,
+    source_text: str,
+) -> list[ScriptSegment]:
+    if previous_source_text == source_text:
+        return segments
+
+    opcodes = SequenceMatcher(
+        None,
+        previous_source_text,
+        source_text,
+        autojunk=False,
+    ).get_opcodes()
+    return [
+        segment.model_copy(
+            update={
+                "source_span": SourceSpan(
+                    start=_remap_source_offset(
+                        segment.source_span.start,
+                        opcodes,
+                        len(previous_source_text),
+                        len(source_text),
+                    ),
+                    end=_remap_source_offset(
+                        segment.source_span.end,
+                        opcodes,
+                        len(previous_source_text),
+                        len(source_text),
+                    ),
+                )
+            }
+        )
+        for segment in segments
+    ]
+
+
+def _remap_source_offset(
+    offset: int,
+    opcodes: list[tuple[str, int, int, int, int]],
+    previous_length: int,
+    source_length: int,
+) -> int:
+    bounded_offset = min(max(offset, 0), previous_length)
+
+    # A zero-width insertion belongs to the text before this boundary. This keeps
+    # one shared boundary for adjacent segments instead of creating overlap.
+    for tag, old_start, old_end, _new_start, new_end in opcodes:
+        if tag == "insert" and bounded_offset == old_start == old_end:
+            return new_end
+
+    for tag, old_start, old_end, new_start, new_end in opcodes:
+        if tag == "insert" or not old_start <= bounded_offset <= old_end:
+            continue
+        if tag == "equal":
+            return new_start + (bounded_offset - old_start)
+        if bounded_offset == old_start:
+            return new_start
+        if bounded_offset == old_end:
+            return new_end
+        old_length = old_end - old_start
+        new_length = new_end - new_start
+        relative_offset = bounded_offset - old_start
+        return new_start + (
+            (relative_offset * new_length + old_length // 2) // old_length
+        )
+    return source_length
+
+
 def _write_script_validation_report(
     workspace: Workspace,
     artifact: ScriptArtifact,
@@ -778,11 +889,22 @@ def _write_script_validation_report(
         chunk_id=artifact.chunk_id,
         source_text=source_text,
         segments=artifact.segments,
+        validate_source_spans=artifact.chunk_id != COMPLETE_SCRIPT_CHUNK_ID,
     )
     write_json(workspace.script_validation_report_path(artifact.chunk_id), report)
 
 
 def _source_text_for_script_artifact(
+    workspace: Workspace,
+    artifact: ScriptArtifact,
+) -> str:
+    if artifact.chunk_id == COMPLETE_SCRIPT_CHUNK_ID:
+        return load_manifested_source_text(workspace)
+
+    return _snapshot_text_for_script_artifact(workspace, artifact)
+
+
+def _snapshot_text_for_script_artifact(
     workspace: Workspace,
     artifact: ScriptArtifact,
 ) -> str:

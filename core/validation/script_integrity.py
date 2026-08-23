@@ -33,6 +33,7 @@ def validate_script_segments(
     segments: list[ScriptSegment],
     source_start: int = 0,
     source_end: int | None = None,
+    validate_source_spans: bool = True,
 ) -> ScriptValidationReport:
     errors: list[str] = []
     reconstructed_parts: list[str] = []
@@ -54,38 +55,44 @@ def validate_script_segments(
                 f"{segment.segment_id} uses attribution phrase as speaker key: {speaker}"
             )
 
-        if segment.source_span.start != expected_start and _content_text(
-            source_text[expected_start : segment.source_span.start]
-        ):
-            errors.append(
-                f"{segment.segment_id} starts at {segment.source_span.start}, "
-                f"expected {expected_start}"
-            )
+        if validate_source_spans:
+            if segment.source_span.start != expected_start and _content_text(
+                source_text[expected_start : segment.source_span.start]
+            ):
+                errors.append(
+                    f"{segment.segment_id} starts at {segment.source_span.start}, "
+                    f"expected {expected_start}"
+                )
 
-        if segment.source_span.end <= segment.source_span.start:
-            errors.append(f"{segment.segment_id} has an empty or negative source span")
+            if segment.source_span.end <= segment.source_span.start:
+                errors.append(f"{segment.segment_id} has an empty or negative source span")
 
-        if segment.source_span.end > source_end:
-            errors.append(f"{segment.segment_id} ends beyond the source text")
-            span_text = ""
-        else:
-            span_text = source_text[segment.source_span.start : segment.source_span.end]
+            if segment.source_span.end > source_end:
+                errors.append(f"{segment.segment_id} ends beyond the source text")
+                span_text = ""
+            else:
+                span_text = source_text[
+                    segment.source_span.start : segment.source_span.end
+                ]
 
-        if _content_text(segment.text) != _content_text(span_text):
-            errors.append(
-                f"{segment.segment_id} script content does not match source span"
-            )
-            line_number, line_text = _line_context(source_text, segment.source_span.start)
-            script_number = _segment_number(segment.segment_id)
-            errors.append(
-                f"line {line_number} in {chunk_id} reads {line_text!r}; "
-                f"script #{script_number} = {json.dumps(segment.script, ensure_ascii=False)}"
-            )
+            if _content_text(segment.text) != _content_text(span_text):
+                errors.append(
+                    f"{segment.segment_id} script content does not match source span"
+                )
+                line_number, line_text = _line_context(
+                    source_text, segment.source_span.start
+                )
+                script_number = _segment_number(segment.segment_id)
+                errors.append(
+                    f"line {line_number} in {chunk_id} reads {line_text!r}; "
+                    f"script #{script_number} = "
+                    f"{json.dumps(segment.script, ensure_ascii=False)}"
+                )
 
         reconstructed_parts.append(segment.text)
         expected_start = segment.source_span.end
 
-    if expected_start != source_end and _content_text(
+    if validate_source_spans and expected_start != source_end and _content_text(
         source_text[expected_start:source_end]
     ):
         errors.append(

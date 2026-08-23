@@ -6,7 +6,8 @@ from config.loader import load_config
 from core.chunking.chunker import chunk_text
 from core.document.manifest import create_source_manifest
 from core.document.txt_loader import load_txt
-from core.models.chunk import ChunksArtifact, ChunkingConfig, TextChunk
+from core.models.chunk import ChunkingConfig, ChunksArtifact, TextChunk
+from core.models.source import SourceManifest
 from core.models.validation import ValidationReport
 from core.validation.text_integrity import validate_chunk_reconstruction
 from storage.json_store import write_json
@@ -71,3 +72,50 @@ def run_chunking_workflow(
         artifact=artifact,
         validation_report=validation_report,
     )
+
+
+def refresh_chunking_snapshot(
+    project_id: str,
+    *,
+    workspace_root: str | Path = "data/interim",
+) -> ChunkingResult:
+    """Rebuild a project's chunk snapshot from its current manifested source file."""
+    workspace = Workspace(project_id, root=workspace_root)
+    if not workspace.source_manifest_path.exists():
+        raise RuntimeError("source manifest not found")
+    if not workspace.chunks_path.exists():
+        raise RuntimeError("chunks artifact not found")
+
+    manifest = SourceManifest.model_validate_json(
+        workspace.source_manifest_path.read_text(encoding="utf-8")
+    )
+    artifact = ChunksArtifact.model_validate_json(
+        workspace.chunks_path.read_text(encoding="utf-8")
+    )
+    source_path = Path(manifest.source_path)
+    if not source_path.is_absolute():
+        source_path = Path.cwd() / source_path
+    if not source_path.exists():
+        raise RuntimeError(f"source text not found: {source_path}")
+
+    return run_chunking_workflow(
+        source_path,
+        project_id,
+        config=artifact.chunking_config,
+        workspace_root=workspace_root,
+    )
+
+
+def load_manifested_source_text(workspace: Workspace) -> str:
+    """Read the current original TXT identified by a project's source manifest."""
+    if not workspace.source_manifest_path.exists():
+        raise RuntimeError("source manifest not found")
+    manifest = SourceManifest.model_validate_json(
+        workspace.source_manifest_path.read_text(encoding="utf-8")
+    )
+    source_path = Path(manifest.source_path)
+    if not source_path.is_absolute():
+        source_path = Path.cwd() / source_path
+    if not source_path.exists():
+        raise RuntimeError(f"source text not found: {source_path}")
+    return source_path.read_text(encoding=manifest.encoding)

@@ -1252,10 +1252,14 @@ def test_character_review_add_merge_and_script_reassignment_update_artifacts(
 def test_manual_script_edit_splits_segment_without_renumbering_existing_ids(
     tmp_path: Path,
 ) -> None:
-    workspace = Workspace("fixture_project", root=tmp_path / "interim")
-    workspace.ensure()
     source_text = "甲乙\n\n　　丙丁"
-    write_json(workspace.chunks_path, {"chunks": [{"text": source_text}]})
+    source_path = tmp_path / "source.txt"
+    source_path.write_text(source_text, encoding="utf-8")
+    workspace = run_chunking_workflow(
+        source_path,
+        "fixture_project",
+        workspace_root=tmp_path / "interim",
+    ).workspace
     write_json(
         workspace.character_registry_path,
         CharacterRegistryArtifact(
@@ -1340,9 +1344,13 @@ def test_manual_script_edit_splits_segment_without_renumbering_existing_ids(
 def test_manual_insert_can_reuse_an_existing_script_only_speaker_key(
     tmp_path: Path,
 ) -> None:
-    workspace = Workspace("fixture_project", root=tmp_path / "interim")
-    workspace.ensure()
-    write_json(workspace.chunks_path, {"chunks": [{"text": "abcd"}]})
+    source_path = tmp_path / "source.txt"
+    source_path.write_text("abcd", encoding="utf-8")
+    workspace = run_chunking_workflow(
+        source_path,
+        "fixture_project",
+        workspace_root=tmp_path / "interim",
+    ).workspace
     write_json(
         workspace.character_registry_path,
         CharacterRegistryArtifact(project_id="fixture_project"),
