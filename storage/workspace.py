@@ -47,6 +47,10 @@ class Workspace:
         return self.audio_dir / "selected_takes.json"
 
     @property
+    def concat_settings_path(self) -> Path:
+        return self.audio_dir / "concat_settings.json"
+
+    @property
     def assembly_manifest_path(self) -> Path:
         return self.project_root / "assembly_manifest.json"
 
