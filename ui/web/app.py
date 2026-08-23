@@ -4,9 +4,12 @@ import json
 import re
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from queue import Queue
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse
@@ -14,7 +17,24 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
+from core.models.audiobook import (
+    AssemblyClipSelection,
+    BackgroundMusicRange,
+    BackgroundMusicRangeSelection,
+    ConcatSettingsArtifact,
+    ScriptPauseOverride,
+    ScriptPauseSelection,
+)
 from core.models.character import CharacterCurationAddition, CharacterCurationUpdate
+from core.models.ir import ScriptSegment
+from core.pipeline.audiobook_assembly import (
+    DEFAULT_BACKGROUND_MUSIC_GAIN_DB,
+    DEFAULT_TARGET_ACTIVE_RMS_DBFS,
+    AudiobookAssemblyProgress,
+    run_audiobook_assembly_workflow,
+    validate_background_music_ranges,
+    validate_script_pause_overrides,
+)
 from core.pipeline.character_review import (
     add_character,
     apply_character_curation,
@@ -23,6 +43,7 @@ from core.pipeline.character_review import (
     apply_script_speaker_edits,
     merge_character,
     rename_character,
+    repair_script_source_spans,
     speaker_options,
     update_script_segment_speaker,
 )
@@ -30,7 +51,7 @@ from core.pipeline.chunk_context_profiler import (
     ContextProfileProgress,
     run_chunk_context_profiler_workflow,
 )
-from core.pipeline.chunking import run_chunking_workflow
+from core.pipeline.chunking import load_manifested_source_text, run_chunking_workflow
 from core.pipeline.qwen_tts import qwen_delete_readiness_report
 from core.pipeline.script_artifact_selection import preferred_script_artifact_paths
 from core.pipeline.script_assembly import (
@@ -58,7 +79,11 @@ from core.pipeline.voice_assignment import (
     select_audio_take,
     selected_audio_take_numbers,
 )
-from core.validation.script_integrity import normalize_content_text
+from core.validation.script_integrity import (
+    normalize_content_text,
+    validate_script_segments,
+)
+from storage.json_store import write_json
 from storage.workspace import Workspace
 from tts.dummy import DummyTTSAdapter
 from tts.qwen.adapter import QwenTTSAdapter
@@ -69,6 +94,7 @@ VIEW_OPTIONS = [
     {"id": "original_text", "label": "Original Text"},
     {"id": "characters", "label": "Characters"},
     {"id": "scripts", "label": "Scripts"},
+    {"id": "concat", "label": "Concat"},
 ]
 
 VIEW_ALIASES = {
@@ -132,6 +158,39 @@ class SegmentAudioTakeJobRequest(BaseModel):
 
 class AudioTakeSelectionRequest(BaseModel):
     take_number: int = Field(ge=1)
+
+
+class BackgroundMusicRangeRequest(BaseModel):
+    music_file: str = Field(min_length=1)
+    start_segment_id: str = Field(min_length=1)
+    end_segment_id: str = Field(min_length=1)
+
+
+class ScriptPauseOverrideRequest(BaseModel):
+    after_segment_id: str = Field(min_length=1)
+    pause_seconds: float = Field(ge=0.0, le=30.0)
+
+
+class AudioAssemblyJobRequest(BaseModel):
+    inter_script_pause_seconds: float = Field(default=0.5, ge=0.0, le=30.0)
+    narration_music_balance: int | None = Field(default=None, ge=0, le=100)
+    # Kept for clients using the previous API. The Concat UI uses the balance control.
+    target_active_rms_dbfs: float | None = Field(
+        default=None,
+        ge=-60.0,
+        le=0.0,
+    )
+    background_music_gain_db: float | None = Field(
+        default=None,
+        ge=-60.0,
+        le=0.0,
+    )
+    script_pause_overrides: list[ScriptPauseOverrideRequest] = Field(
+        default_factory=list
+    )
+    background_music_ranges: list[BackgroundMusicRangeRequest] = Field(
+        default_factory=list
+    )
 
 
 class CharacterAddRequest(BaseModel):
@@ -275,6 +334,35 @@ class JobRegistry:
             updater(self._jobs[job_id])
 
 
+class SerialAudioGenerationQueue:
+    """Run audio-take jobs in FIFO order on one daemon worker."""
+
+    def __init__(self) -> None:
+        self._tasks: Queue[Callable[[], None]] = Queue()
+        self._start_lock = threading.Lock()
+        self._worker: threading.Thread | None = None
+
+    def submit(self, task: Callable[[], None]) -> None:
+        self._tasks.put(task)
+        with self._start_lock:
+            if self._worker is not None and self._worker.is_alive():
+                return
+            self._worker = threading.Thread(
+                target=self._run,
+                name="narrare-audio-generation-queue",
+                daemon=True,
+            )
+            self._worker.start()
+
+    def _run(self) -> None:
+        while True:
+            task = self._tasks.get()
+            try:
+                task()
+            finally:
+                self._tasks.task_done()
+
+
 def create_app(
     *,
     raw_dir: str | Path = "data/raw",
@@ -287,6 +375,7 @@ def create_app(
     app.state.workspace_root = Path(workspace_root)
     app.state.voice_inventory_path = Path(voice_inventory_path)
     app.state.jobs = JobRegistry()
+    app.state.audio_generation_queue = SerialAudioGenerationQueue()
     app.state.tts_adapter_name = tts_adapter_name
 
     templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
@@ -397,6 +486,8 @@ def create_app(
             return _characters_view(request, workspace)
         if view_type == "scripts":
             return _scripts_view(workspace, chunk_id)
+        if view_type == "concat":
+            return _concat_view(request, workspace)
         raise HTTPException(status_code=404, detail="unknown view type")
 
     @app.post("/api/stage1/jobs")
@@ -719,6 +810,20 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _scripts_view(_workspace(request, project_id), None)
 
+    @app.post("/api/projects/{project_id}/script-source-spans/repair")
+    def repair_script_source_spans_endpoint(
+        request: Request,
+        project_id: str,
+    ) -> dict[str, Any]:
+        try:
+            repair_script_source_spans(
+                project_id,
+                workspace_root=_state_path(request, "workspace_root"),
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _scripts_view(_workspace(request, project_id), None)
+
     @app.post("/api/projects/{project_id}/voice-samples")
     def generate_voice_sample_endpoint(
         request: Request,
@@ -782,12 +887,14 @@ def create_app(
 
         registry: JobRegistry = request.app.state.jobs
         job = registry.create(project_id, "tts", "all")
-        thread = threading.Thread(
-            target=_run_audio_generation_job,
-            args=(request.app, job.job_id, project_id, payload.only_missing),
-            daemon=True,
+        request.app.state.audio_generation_queue.submit(
+            lambda: _run_audio_generation_job(
+                request.app,
+                job.job_id,
+                project_id,
+                payload.only_missing,
+            )
         )
-        thread.start()
         return job.to_dict()
 
     @app.post("/api/projects/{project_id}/audio/segment-jobs")
@@ -799,9 +906,64 @@ def create_app(
         _ensure_tts_generation_enabled(request)
         registry: JobRegistry = request.app.state.jobs
         job = registry.create(project_id, "tts", payload.segment_id)
+        request.app.state.audio_generation_queue.submit(
+            lambda: _run_segment_audio_take_job(
+                request.app,
+                job.job_id,
+                project_id,
+                payload.segment_id,
+            )
+        )
+        return job.to_dict()
+
+    @app.post("/api/projects/{project_id}/audio/assembly-jobs")
+    def start_audio_assembly_job(
+        request: Request,
+        project_id: str,
+        payload: AudioAssemblyJobRequest,
+    ) -> dict[str, Any]:
+        workspace = _workspace(request, project_id)
+        script_payload = _scripts_view(workspace, None)
+        if not script_payload.get("available"):
+            raise HTTPException(status_code=404, detail="script artifact not found")
+        ranges = _resolve_background_music_ranges(request, payload)
+        pause_overrides = _resolve_script_pause_overrides(payload)
+        clips = [
+            _assembly_clip_placeholder(segment)
+            for segment in script_payload.get("segments", [])
+        ]
+        try:
+            validate_background_music_ranges(clips, ranges)
+            validate_script_pause_overrides(clips, pause_overrides)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        (
+            target_active_rms_dbfs,
+            background_music_gain_db,
+            narration_music_balance,
+        ) = _resolve_audio_mix(payload)
+        _save_concat_settings(
+            workspace,
+            script_payload.get("segments", []),
+            payload,
+            narration_music_balance,
+        )
+
+        registry: JobRegistry = request.app.state.jobs
+        job = registry.create(project_id, "assembly", "final")
         thread = threading.Thread(
-            target=_run_segment_audio_take_job,
-            args=(request.app, job.job_id, project_id, payload.segment_id),
+            target=_run_audio_assembly_job,
+            args=(
+                request.app,
+                job.job_id,
+                project_id,
+                payload.inter_script_pause_seconds,
+                target_active_rms_dbfs,
+                background_music_gain_db,
+                ranges,
+                pause_overrides,
+                narration_music_balance,
+            ),
             daemon=True,
         )
         thread.start()
@@ -1217,6 +1379,69 @@ def _run_segment_audio_take_job(
         registry.update(job_id, fail)
 
 
+def _run_audio_assembly_job(
+    app: FastAPI,
+    job_id: str,
+    project_id: str,
+    inter_script_pause_seconds: float,
+    target_active_rms_dbfs: float,
+    background_music_gain_db: float,
+    background_music_ranges: list[BackgroundMusicRange],
+    script_pause_overrides: list[ScriptPauseOverride],
+    narration_music_balance: int,
+) -> None:
+    registry: JobRegistry = app.state.jobs
+    workspace_root: Path = app.state.workspace_root
+
+    def on_progress(progress: AudiobookAssemblyProgress) -> None:
+        def update(job: PipelineJob) -> None:
+            job.status = progress.status
+            job.total_chunks = progress.total_clips
+            job.completed_chunks = progress.completed_clips
+            job.current_chunk_id = progress.current_segment_id
+            job.current_speaker = None
+
+        registry.update(job_id, update)
+
+    try:
+        result = run_audiobook_assembly_workflow(
+            project_id,
+            workspace_root=workspace_root,
+            target_active_rms_dbfs=target_active_rms_dbfs,
+            inter_script_pause_seconds=inter_script_pause_seconds,
+            background_music_gain_db=background_music_gain_db,
+            background_music_ranges=background_music_ranges,
+            script_pause_overrides=script_pause_overrides,
+            narration_music_balance=narration_music_balance,
+            progress_callback=on_progress,
+        )
+
+        def complete(job: PipelineJob) -> None:
+            job.status = "complete"
+            job.total_chunks = result.clip_count
+            job.completed_chunks = result.clip_count
+            job.current_chunk_id = None
+            job.artifact_paths = {
+                "audiobook": result.output_path,
+                "assembly_manifest": result.assembly_manifest_path,
+                "final_manifest": str(
+                    Workspace(project_id, root=workspace_root).final_audiobook_manifest_path
+                ),
+            }
+
+        registry.update(job_id, complete)
+    except Exception as exc:
+        error_message = str(exc)
+
+        def fail(job: PipelineJob) -> None:
+            job.status = "failed"
+            if not job.errors:
+                job.errors = [error_message]
+            job.current_chunk_id = None
+
+        registry.update(job_id, fail)
+
+
 def _chunks_response(workspace: Workspace) -> dict[str, Any]:
     artifact = _read_json(workspace.chunks_path)
     report = (
@@ -1488,10 +1713,14 @@ def get_script_payload(workspace: Workspace, chunk_id: str) -> dict[str, Any]:
     artifact = _read_json(artifact_path)
     report = _read_json(report_path) if report_path.exists() else None
     source_text = _source_text_for_script_artifact(workspace, artifact)
+    report = _current_script_validation_report(
+        workspace, artifact, source_text, report
+    )
     segments = _script_segments_with_validation(
         source_text,
         artifact.get("segments", []),
         report or {},
+        validate_source_spans=artifact.get("chunk_id") != COMPLETE_SCRIPT_CHUNK_ID,
     )
     return {
         "chunk_id": chunk_id,
@@ -1511,10 +1740,14 @@ def _continuous_script_payload(workspace: Workspace) -> dict[str, Any] | None:
             )
             report = _read_json(report_path) if report_path.exists() else None
             source_text = _source_text_for_script_artifact(workspace, artifact)
+            report = _current_script_validation_report(
+                workspace, artifact, source_text, report
+            )
             segments = _script_segments_with_validation(
                 source_text,
                 artifact.get("segments", []),
                 report or {},
+                validate_source_spans=False,
             )
             return {
                 "chunk_id": chunk_id,
@@ -1586,10 +1819,7 @@ def _source_text_for_script_artifact(
     artifact: dict[str, Any],
 ) -> str:
     if artifact.get("chunk_id") == COMPLETE_SCRIPT_CHUNK_ID:
-        return "".join(
-            chunk.get("text", "")
-            for chunk in _read_json(workspace.chunks_path).get("chunks", [])
-        )
+        return load_manifested_source_text(workspace)
 
     chunk_source_path = Path(artifact["chunk_source_path"])
     if not chunk_source_path.is_absolute():
@@ -1599,6 +1829,26 @@ def _source_text_for_script_artifact(
         if chunk_source_path.exists()
         else ""
     )
+
+
+def _current_script_validation_report(
+    workspace: Workspace,
+    artifact: dict[str, Any],
+    source_text: str,
+    stored_report: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if artifact.get("chunk_id") != COMPLETE_SCRIPT_CHUNK_ID:
+        return stored_report
+    return validate_script_segments(
+        project_id=workspace.project_id,
+        chunk_id=COMPLETE_SCRIPT_CHUNK_ID,
+        source_text=source_text,
+        segments=[
+            ScriptSegment.model_validate(segment)
+            for segment in artifact.get("segments", [])
+        ],
+        validate_source_spans=False,
+    ).model_dump()
 
 
 def _chunk_id_from_script_artifact_path(path: Path) -> str:
@@ -1686,6 +1936,8 @@ def _script_segments_with_validation(
     source_text: str,
     segments: list[dict[str, Any]],
     report: dict[str, Any],
+    *,
+    validate_source_spans: bool = True,
 ) -> list[dict[str, Any]]:
     expected_start = 0
     report_errors = report.get("errors", [])
@@ -1697,19 +1949,22 @@ def _script_segments_with_validation(
         errors = []
         if any(segment_id in error for error in report_errors):
             errors.extend(error for error in report_errors if segment_id in error)
-        if span["start"] != expected_start and normalize_content_text(
-            source_text[expected_start : span["start"]]
-        ):
-            errors.append(f"span starts at {span['start']}, expected {expected_start}")
-        if span["end"] <= span["start"]:
-            errors.append("span is empty or negative")
-        if span["end"] > len(source_text):
-            errors.append("span ends beyond source text")
-            source_slice = ""
-        else:
-            source_slice = source_text[span["start"] : span["end"]]
-        if normalize_content_text(text) != normalize_content_text(source_slice):
-            errors.append("script text does not match source span")
+        if validate_source_spans:
+            if span["start"] != expected_start and normalize_content_text(
+                source_text[expected_start : span["start"]]
+            ):
+                errors.append(
+                    f"span starts at {span['start']}, expected {expected_start}"
+                )
+            if span["end"] <= span["start"]:
+                errors.append("span is empty or negative")
+            if span["end"] > len(source_text):
+                errors.append("span ends beyond source text")
+                source_slice = ""
+            else:
+                source_slice = source_text[span["start"] : span["end"]]
+            if normalize_content_text(text) != normalize_content_text(source_slice):
+                errors.append("script text does not match source span")
         expected_start = span["end"]
         output.append(
             {
@@ -1796,6 +2051,199 @@ def _segments_with_audio_takes(
 
 def _read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+BACKGROUND_MUSIC_EXTENSIONS = frozenset({".wav", ".flac", ".mp3", ".ogg"})
+DEFAULT_NARRATION_MUSIC_BALANCE = 50
+
+
+def _concat_view(request: Request, workspace: Workspace) -> dict[str, Any]:
+    scripts = _scripts_view(workspace, None)
+    if not scripts.get("available"):
+        return _empty_view(
+            workspace.project_id,
+            "concat",
+            "A complete script is required before final audio can be assembled.",
+        )
+
+    final_manifest = None
+    if workspace.final_audiobook_manifest_path.exists():
+        try:
+            final_manifest = _read_json(workspace.final_audiobook_manifest_path)
+        except (OSError, ValueError):
+            final_manifest = None
+    saved_settings = _load_concat_settings(workspace)
+    return {
+        "project_id": workspace.project_id,
+        "view_type": "concat",
+        "available": True,
+        "segments": [
+            {
+                "segment_id": segment["segment_id"],
+                "speaker": segment["speaker"],
+                "text_preview": segment["text"][:72],
+            }
+            for segment in scripts.get("segments", [])
+        ],
+        "background_music_files": _background_music_files(request),
+        "default_inter_script_pause_seconds": 0.5,
+        "default_narration_music_balance": DEFAULT_NARRATION_MUSIC_BALANCE,
+        "saved_settings": (
+            saved_settings.model_dump(mode="json") if saved_settings else None
+        ),
+        "final_audiobook_url": (
+            _audio_url(workspace, str(workspace.final_audiobook_path))
+            if workspace.final_audiobook_path.exists()
+            else None
+        ),
+        "final_manifest": final_manifest,
+    }
+
+
+def _background_music_files(request: Request) -> list[dict[str, str]]:
+    bgm_dir = _state_path(request, "raw_dir") / "bgm"
+    if not bgm_dir.is_dir():
+        return []
+    return [
+        {"name": path.name, "path": str(path.resolve())}
+        for path in sorted(bgm_dir.iterdir())
+        if path.is_file() and path.suffix.lower() in BACKGROUND_MUSIC_EXTENSIONS
+    ]
+
+
+def _resolve_background_music_ranges(
+    request: Request,
+    payload: AudioAssemblyJobRequest,
+) -> list[BackgroundMusicRange]:
+    files = {
+        item["name"]: item["path"] for item in _background_music_files(request)
+    }
+    ranges = []
+    for selection in payload.background_music_ranges:
+        music_path = files.get(selection.music_file)
+        if music_path is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "background music file is not available under data/raw/bgm: "
+                    f"{selection.music_file}"
+                ),
+            )
+        ranges.append(
+            BackgroundMusicRange(
+                music_path=music_path,
+                start_segment_id=selection.start_segment_id,
+                end_segment_id=selection.end_segment_id,
+            )
+        )
+    return ranges
+
+
+def _resolve_script_pause_overrides(
+    payload: AudioAssemblyJobRequest,
+) -> list[ScriptPauseOverride]:
+    return [
+        ScriptPauseOverride(
+            after_segment_id=selection.after_segment_id,
+            pause_seconds=selection.pause_seconds,
+        )
+        for selection in payload.script_pause_overrides
+    ]
+
+
+def _resolve_audio_mix(
+    payload: AudioAssemblyJobRequest,
+) -> tuple[float, float, int]:
+    """Translate the human-facing balance slider to deterministic render settings."""
+    if payload.narration_music_balance is not None:
+        balance = payload.narration_music_balance
+        return (
+            DEFAULT_TARGET_ACTIVE_RMS_DBFS,
+            _background_music_gain_for_balance(balance),
+            balance,
+        )
+    target = payload.target_active_rms_dbfs
+    if target is None:
+        target = DEFAULT_TARGET_ACTIVE_RMS_DBFS
+    gain = payload.background_music_gain_db
+    if gain is None:
+        gain = DEFAULT_BACKGROUND_MUSIC_GAIN_DB
+    return target, gain, _balance_for_background_music_gain(gain)
+
+
+def _background_music_gain_for_balance(balance: int) -> float:
+    """Keep the historical default at 50 while allowing a quiet-to-present mix."""
+    if balance <= 25:
+        return -60.0 + (24.0 * balance / 25.0)
+    return -36.0 + (24.0 * (balance - 25) / 75.0)
+
+
+def _balance_for_background_music_gain(gain_db: float) -> int:
+    if gain_db <= -36.0:
+        return round(max(0.0, min(25.0, (gain_db + 60.0) * 25.0 / 24.0)))
+    return round(max(25.0, min(100.0, 25.0 + (gain_db + 36.0) * 75.0 / 24.0)))
+
+
+def _save_concat_settings(
+    workspace: Workspace,
+    segments: list[dict[str, Any]],
+    payload: AudioAssemblyJobRequest,
+    narration_music_balance: int,
+) -> None:
+    """Persist reusable Concat choices using both script IDs and indexes."""
+    script_index = {
+        str(segment["segment_id"]): index for index, segment in enumerate(segments)
+    }
+    settings = ConcatSettingsArtifact(
+        project_id=workspace.project_id,
+        script_artifact_path=str(workspace.script_artifact_path(COMPLETE_SCRIPT_CHUNK_ID)),
+        updated_at=datetime.now(UTC),
+        inter_script_pause_seconds=payload.inter_script_pause_seconds,
+        narration_music_balance=narration_music_balance,
+        background_music_ranges=[
+            BackgroundMusicRangeSelection(
+                music_file=selection.music_file,
+                start_segment_id=selection.start_segment_id,
+                end_segment_id=selection.end_segment_id,
+                start_script_index=script_index[selection.start_segment_id],
+                end_script_index=script_index[selection.end_segment_id],
+            )
+            for selection in payload.background_music_ranges
+        ],
+        script_pause_overrides=[
+            ScriptPauseSelection(
+                after_segment_id=selection.after_segment_id,
+                after_script_index=script_index[selection.after_segment_id],
+                pause_seconds=selection.pause_seconds,
+            )
+            for selection in payload.script_pause_overrides
+        ],
+    )
+    write_json(workspace.concat_settings_path, settings)
+
+
+def _load_concat_settings(workspace: Workspace) -> ConcatSettingsArtifact | None:
+    if not workspace.concat_settings_path.exists():
+        return None
+    try:
+        return ConcatSettingsArtifact.model_validate_json(
+            workspace.concat_settings_path.read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+
+
+def _assembly_clip_placeholder(segment: dict[str, Any]) -> AssemblyClipSelection:
+    """Build the minimal ordered clip record needed for range validation."""
+    return AssemblyClipSelection(
+        segment_id=str(segment["segment_id"]),
+        speaker=str(segment["speaker"]),
+        take_number=1,
+        voice_profile_id="pending",
+        text_sha256="pending",
+        audio_path="pending.wav",
+        take_manifest_path="pending.json",
+    )
 
 
 def _canonical_view_type(view_type: str) -> str:
