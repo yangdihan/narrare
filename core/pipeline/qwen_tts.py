@@ -40,8 +40,9 @@ def create_qwen_voice_prompt(
     output_dir: str | Path = "data/voices/qwen/prompts",
     voice_inventory_path: str | Path = "data/voices/qwen/voice_profiles.json",
     adapter: QwenTTSAdapter | None = None,
+    prompt_filename: str | None = None,
 ) -> dict[str, object]:
-    output_path = Path(output_dir) / f"{_safe_id(profile_id)}.pt"
+    output_path = Path(output_dir) / (prompt_filename or f"{_safe_id(profile_id)}.pt")
     adapter = adapter or QwenTTSAdapter()
     prompt_path = adapter.create_voice_prompt(
         sample_path=sample_path,

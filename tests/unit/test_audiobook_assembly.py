@@ -16,6 +16,7 @@ from core.models.voice import (
     VoiceAssignment,
     VoiceAssignmentArtifact,
 )
+from core.pipeline import audiobook_assembly as assembly_pipeline
 from core.pipeline.audiobook_assembly import (
     build_assembly_manifest,
     run_audiobook_assembly_workflow,
@@ -160,6 +161,40 @@ def test_assembly_uses_custom_pause_for_one_script_boundary(tmp_path: Path) -> N
     assert np.max(np.abs(audio[24_000:54_000])) == 0
 
 
+def test_assembly_allows_a_music_only_outro_after_the_final_script(
+    tmp_path: Path,
+) -> None:
+    workspace = _write_assembly_fixture(tmp_path)
+    music_path = tmp_path / "loop.wav"
+    _write_music_loop(music_path)
+
+    result = run_audiobook_assembly_workflow(
+        "fixture_project",
+        workspace_root=workspace.root,
+        background_music_gain_db=-12.0,
+        background_music_ranges=[
+            BackgroundMusicRange(
+                music_path=str(music_path),
+                start_segment_id="seg_000002",
+                end_segment_id="seg_000002",
+            )
+        ],
+        script_pause_overrides=[
+            ScriptPauseOverride(
+                after_segment_id="seg_000002",
+                pause_seconds=1.0,
+            )
+        ],
+    )
+
+    assert result.duration_seconds == 3.5
+    audio, sample_rate = sf.read(workspace.final_audiobook_path, dtype="float32")
+    assert sample_rate == 24_000
+    outro = audio[int(2.5 * sample_rate) :]
+    assert len(outro) == sample_rate
+    assert np.max(np.abs(outro)) > 0.001
+
+
 def test_background_music_fades_in_and_out_within_its_selected_range(
     tmp_path: Path,
 ) -> None:
@@ -223,6 +258,32 @@ def test_background_music_fades_in_and_out_within_its_selected_range(
         + 10.0
     )
     assert np.max(np.abs(audio[-sample_rate:])) < 0.001
+
+
+def test_read_mono_audio_falls_back_to_librosa_for_m4a(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    music_path = tmp_path / "loop.m4a"
+    music_path.write_bytes(b"m4a placeholder")
+
+    def fail_soundfile_read(*args, **kwargs):
+        raise sf.LibsndfileError("unsupported format")
+
+    def fake_librosa_load(path, *, sr, mono, dtype):
+        assert path == music_path
+        assert sr is None
+        assert mono is True
+        assert dtype is np.float32
+        return np.array([0.5, -0.5], dtype=np.float32), 44_100
+
+    monkeypatch.setattr(assembly_pipeline.sf, "read", fail_soundfile_read)
+    monkeypatch.setattr(assembly_pipeline.librosa, "load", fake_librosa_load)
+
+    samples, sample_rate = assembly_pipeline._read_mono_audio(music_path)
+
+    assert sample_rate == 44_100
+    np.testing.assert_allclose(samples, [0.5, -0.5])
 
 
 def _write_assembly_fixture(tmp_path: Path) -> Workspace:

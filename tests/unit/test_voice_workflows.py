@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from core.pipeline.voice_assignment import (
     select_audio_take,
     selected_audio_take_numbers,
 )
+from core.pipeline.voice_sampling import create_qwen_voice_sample
 from storage.json_store import write_json
 from storage.workspace import Workspace
 from tts.base import SynthesisRequest, SynthesisResult
@@ -221,6 +223,36 @@ class _PromptAdapter:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b"prompt")
         return output
+
+
+def test_create_qwen_voice_sample_preserves_filename_and_transcript(
+    tmp_path: Path,
+) -> None:
+    uploaded = tmp_path / "upload.wav"
+    uploaded.write_bytes(b"audio")
+    inventory = tmp_path / "voices" / "voice_profiles.json"
+
+    result = create_qwen_voice_sample(
+        uploaded_audio_path=uploaded,
+        original_filename="演员 样本.wav",
+        transcript="这是样本中的台词。",
+        language="Chinese",
+        voice_root=tmp_path / "voices",
+        voice_inventory_path=inventory,
+        adapter=_PromptAdapter(),
+    )
+
+    assert Path(result["sample_path"]).name == "演员 样本.wav"
+    assert Path(result["sample_path"]).read_bytes() == b"audio"
+    assert Path(result["prompt_path"]).name == "演员 样本.pt"
+    assert Path(result["prompt_path"]).read_bytes() == b"prompt"
+    metadata = json.loads(Path(result["transcript_path"]).read_text(encoding="utf-8"))
+    assert metadata["language"] == "Chinese"
+    assert metadata["transcript"] == "这是样本中的台词。"
+    inventory_artifact = VoiceInventoryArtifact.model_validate_json(
+        inventory.read_text(encoding="utf-8")
+    )
+    assert inventory_artifact.profiles[0].display_name == "演员 样本"
 
 
 class _ClipAdapter:

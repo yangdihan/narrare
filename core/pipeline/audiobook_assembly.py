@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+import librosa
 import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
@@ -271,7 +272,9 @@ def render_assembly_manifest(
                         output_peak_dbfs=peak_dbfs,
                     )
                 )
-                if index < len(manifest.clips) - 1:
+                has_next_clip = index < len(manifest.clips) - 1
+                has_custom_pause = clip.segment_id in pause_override_by_segment
+                if has_next_clip or has_custom_pause:
                     pause_seconds = pause_override_by_segment.get(
                         clip.segment_id,
                         manifest.inter_script_pause_seconds,
@@ -282,7 +285,8 @@ def render_assembly_manifest(
                     )
                     pause_loop = (
                         music_loop
-                        if music_loop is not None and index < music_loop.end_index
+                        if music_loop is not None
+                        and (index < music_loop.end_index or not has_next_clip)
                         else None
                     )
                     rendered_pause = _mix_background_music(
@@ -427,7 +431,7 @@ def validate_script_pause_overrides(
     clips: list[AssemblyClipSelection],
     overrides: list[ScriptPauseOverride],
 ) -> None:
-    """Ensure custom pauses target one real, non-final script boundary each."""
+    """Ensure custom pauses target one real script boundary or an outro tail."""
     segment_index = {clip.segment_id: index for index, clip in enumerate(clips)}
     errors: list[str] = []
     seen_segment_ids: set[str] = set()
@@ -435,11 +439,6 @@ def validate_script_pause_overrides(
         index = segment_index.get(override.after_segment_id)
         if index is None:
             errors.append(f"custom pause script not found: {override.after_segment_id}")
-        elif index == len(clips) - 1:
-            errors.append(
-                "custom pauses must be between scripts, not after the final script: "
-                f"{override.after_segment_id}"
-            )
         elif override.after_segment_id in seen_segment_ids:
             errors.append(
                 "only one custom pause may follow each script: "
@@ -551,14 +550,24 @@ def _read_mono_audio(path: str | Path) -> tuple[np.ndarray, int]:
     audio_path = _resolve_audio_path(path)
     if not audio_path.exists():
         raise RuntimeError(f"selected audio file not found: {audio_path}")
-    samples, sample_rate = sf.read(
-        audio_path,
-        dtype="float32",
-        always_2d=True,
-    )
-    if not len(samples):
+    try:
+        samples, sample_rate = sf.read(
+            audio_path,
+            dtype="float32",
+            always_2d=True,
+        )
+        mono = np.mean(samples, axis=1, dtype=np.float32)
+    except sf.LibsndfileError:
+        if audio_path.suffix.lower() != ".m4a":
+            raise
+        mono, sample_rate = librosa.load(
+            audio_path,
+            sr=None,
+            mono=True,
+            dtype=np.float32,
+        )
+    if not len(mono):
         raise RuntimeError(f"selected audio file is empty: {audio_path}")
-    mono = np.mean(samples, axis=1, dtype=np.float32)
     mono = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0)
     mono -= np.mean(mono, dtype=np.float64)
     return mono.astype(np.float32, copy=False), int(sample_rate)
