@@ -245,6 +245,7 @@ def run_audio_assemble_command(
     project_id: str,
     target_active_rms_dbfs: float,
     peak_ceiling_dbfs: float,
+    inter_script_pause_seconds: float,
 ) -> None:
     renderer = AudiobookProgressRenderer(enabled=sys.stderr.isatty())
     try:
@@ -252,6 +253,7 @@ def run_audio_assemble_command(
             project_id,
             target_active_rms_dbfs=target_active_rms_dbfs,
             peak_ceiling_dbfs=peak_ceiling_dbfs,
+            inter_script_pause_seconds=inter_script_pause_seconds,
             progress_callback=renderer.update,
         )
     except RuntimeError as exc:
@@ -706,6 +708,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=-1.0,
     )
+    assemble_audio_parser.add_argument(
+        "--inter-script-pause-seconds",
+        type=float,
+        default=0.5,
+        help="Silence inserted between adjacent script clips (default: 0.5).",
+    )
 
     qwen_bootstrap_parser = subparsers.add_parser(
         "qwen-bootstrap",
@@ -812,6 +820,7 @@ def main(argv: list[str] | None = None) -> None:
             args.project_id,
             args.target_active_rms_dbfs,
             args.peak_ceiling_dbfs,
+            args.inter_script_pause_seconds,
         )
         return
 

@@ -50,7 +50,8 @@ main {
 
 button,
 select,
-input {
+input,
+textarea {
   min-height: 36px;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -84,7 +85,8 @@ label {
 }
 
 select,
-input {
+input,
+textarea {
   min-width: 180px;
   padding: 0 9px;
   text-transform: none;
@@ -213,6 +215,144 @@ progress {
 
 .panel-actions progress {
   width: 140px;
+}
+
+.sampling-card {
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.sampling-card h3 {
+  margin: 0 0 10px;
+  font-size: 14px;
+}
+
+.sampling-form {
+  display: grid;
+  gap: 12px;
+}
+
+.sampling-form textarea {
+  width: 100%;
+  min-height: 108px;
+  padding: 9px;
+  resize: vertical;
+  text-transform: none;
+}
+
+.sampling-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.sampling-actions .status {
+  margin: 0;
+}
+
+.concat-help,
+.concat-ranges,
+.concat-pauses,
+.concat-balance,
+.concat-final-audio {
+  margin-bottom: 14px;
+}
+
+.concat-field {
+  display: grid;
+  max-width: 240px;
+  gap: 4px;
+  margin-bottom: 14px;
+}
+
+.concat-range-list {
+  display: grid;
+  gap: 10px;
+  margin: 10px 0;
+}
+
+.concat-range {
+  display: grid;
+  gap: 8px;
+}
+
+.concat-range h4 {
+  margin: 0;
+}
+
+.concat-range-controls {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) minmax(190px, 1fr) minmax(190px, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.concat-range-controls label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.concat-range-controls select {
+  min-width: 0;
+}
+
+.concat-balance {
+  display: grid;
+  gap: 6px;
+}
+
+.concat-balance h3,
+.concat-pauses h3 {
+  margin: 0;
+}
+
+.concat-balance-control {
+  display: grid;
+  gap: 5px;
+  max-width: 460px;
+}
+
+.concat-balance-endpoints {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.concat-balance-control input {
+  width: 100%;
+}
+
+.concat-pause-list {
+  display: grid;
+  gap: 10px;
+  margin: 10px 0;
+}
+
+.concat-pause {
+  display: grid;
+  grid-template-columns: minmax(190px, 1fr) minmax(130px, 0.45fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.concat-pause label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.concat-final-audio audio {
+  width: 100%;
+}
+
+.concat-validation {
+  margin-top: 10px;
 }
 
 .panel-job-status {
@@ -644,6 +784,14 @@ li {
 
   .panel {
     min-height: 520px;
+  }
+
+  .concat-range-controls {
+    grid-template-columns: 1fr;
+  }
+
+  .concat-pause {
+    grid-template-columns: 1fr;
   }
 
   .voice-controls {

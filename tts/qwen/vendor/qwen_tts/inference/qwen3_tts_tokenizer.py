@@ -26,11 +26,11 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 from transformers import AutoConfig, AutoFeatureExtractor, AutoModel
 
-from ..core import (
-    Qwen3TTSTokenizerV1Config,
-    Qwen3TTSTokenizerV1Model,
+from ..core.tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import (
     Qwen3TTSTokenizerV2Config,
-    Qwen3TTSTokenizerV2Model,
+)
+from ..core.tokenizer_25hz.configuration_qwen3_tts_tokenizer_v1 import (
+    Qwen3TTSTokenizerV1Config,
 )
 
 AudioInput = Union[
@@ -79,13 +79,47 @@ class Qwen3TTSTokenizer:
         inst = cls()
 
         AutoConfig.register("qwen3_tts_tokenizer_25hz", Qwen3TTSTokenizerV1Config)
-        AutoModel.register(Qwen3TTSTokenizerV1Config, Qwen3TTSTokenizerV1Model)
-
         AutoConfig.register("qwen3_tts_tokenizer_12hz", Qwen3TTSTokenizerV2Config)
-        AutoModel.register(Qwen3TTSTokenizerV2Config, Qwen3TTSTokenizerV2Model)
+
+        config_keys = {
+            "cache_dir",
+            "force_download",
+            "local_files_only",
+            "proxies",
+            "revision",
+            "subfolder",
+            "token",
+            "trust_remote_code",
+            "use_auth_token",
+        }
+        config_kwargs = {
+            key: value for key, value in kwargs.items() if key in config_keys
+        }
+        config = AutoConfig.from_pretrained(
+            pretrained_model_name_or_path,
+            **config_kwargs,
+        )
+        if isinstance(config, Qwen3TTSTokenizerV1Config):
+            from ..core.tokenizer_25hz.modeling_qwen3_tts_tokenizer_v1 import (
+                Qwen3TTSTokenizerV1Model,
+            )
+
+            AutoModel.register(Qwen3TTSTokenizerV1Config, Qwen3TTSTokenizerV1Model)
+        elif isinstance(config, Qwen3TTSTokenizerV2Config):
+            from ..core.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import (
+                Qwen3TTSTokenizerV2Model,
+            )
+
+            AutoModel.register(Qwen3TTSTokenizerV2Config, Qwen3TTSTokenizerV2Model)
+        else:
+            raise ValueError(f"Unsupported Qwen TTS tokenizer: {config.model_type}")
 
         inst.feature_extractor = AutoFeatureExtractor.from_pretrained(pretrained_model_name_or_path)
-        inst.model = AutoModel.from_pretrained(pretrained_model_name_or_path, **kwargs)
+        inst.model = AutoModel.from_pretrained(
+            pretrained_model_name_or_path,
+            config=config,
+            **kwargs,
+        )
         inst.config = inst.model.config
 
         inst.device = getattr(inst.model, "device", None)

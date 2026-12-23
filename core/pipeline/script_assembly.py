@@ -9,6 +9,7 @@ from core.ir.script_builder import split_long_script_segments
 from core.models.chunk import ChunksArtifact
 from core.models.ir import ScriptArtifact, ScriptSegment
 from core.models.source import SourceSpan
+from core.pipeline.chunking import load_manifested_source_text
 from core.validation.script_integrity import sha256_text, validate_script_segments
 from storage.json_store import write_json
 from storage.workspace import Workspace
@@ -90,6 +91,7 @@ def run_script_assembly_workflow(
         source_offset += len(chunk.text)
 
     complete_source = "".join(source_parts)
+    original_source = load_manifested_source_text(workspace)
     previous_segments = (
         previous_complete_artifact.segments if previous_complete_artifact else []
     )
@@ -105,7 +107,7 @@ def run_script_assembly_workflow(
         project_id=project_id,
         chunk_id=COMPLETE_SCRIPT_CHUNK_ID,
         chunk_source_path=str(workspace.chunks_path),
-        chunk_sha256=sha256_text(complete_source),
+        chunk_sha256=sha256_text(original_source),
         llm_provider=provider or "unknown",
         llm_model=model or "unknown",
         response_source="assembled",
@@ -115,8 +117,9 @@ def run_script_assembly_workflow(
     validation_report = validate_script_segments(
         project_id=project_id,
         chunk_id=COMPLETE_SCRIPT_CHUNK_ID,
-        source_text=complete_source,
+        source_text=original_source,
         segments=complete_artifact.segments,
+        validate_source_spans=False,
     )
 
     write_json(workspace.script_artifact_path(COMPLETE_SCRIPT_CHUNK_ID), complete_artifact)

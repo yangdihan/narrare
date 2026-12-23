@@ -435,7 +435,7 @@ def test_chunk_context_profiler_writes_context_and_registry(
     assert workspace.character_registry_path.exists()
 
 
-def test_script_converter_prompt_does_not_include_stage1_metadata() -> None:
+def test_script_converter_prompt_works_without_stage1_metadata() -> None:
     prompt = build_script_converter_user_prompt(
         chunk_id="chunk_0001",
         chunk_text="“你好。”",
@@ -446,6 +446,114 @@ def test_script_converter_prompt_does_not_include_stage1_metadata() -> None:
     assert "Stage 1" not in prompt
     assert "Prefer a stable speaker key" not in prompt
     assert "The source chunk is the only source for script values." in prompt
+
+
+def test_script_converter_prompt_includes_stage1_metadata_for_attribution() -> None:
+    prompt = build_script_converter_user_prompt(
+        chunk_id="chunk_0001",
+        chunk_text="“你好。”",
+        stage1_context={
+            "scene_hint": "安德鲁向听众问好。",
+            "known_characters": [
+                {
+                    "character_id": "character_001",
+                    "canonical_name": "安德鲁·马丁",
+                    "stable_aliases": ["安德鲁"],
+                }
+            ],
+            "aliases_observed": [],
+            "contextual_references": [],
+            "unresolved_pronouns": [],
+            "important_context": ["本段只有安德鲁发言。"],
+        },
+    )
+
+    assert '"stage1_context"' in prompt
+    assert '"canonical_name": "安德鲁·马丁"' in prompt
+    assert "Use Stage 1 context only to resolve speaker identity and aliases" in prompt
+    assert "Never copy scene summaries" in prompt
+
+
+def test_script_conversion_workflow_loads_stage1_hint(tmp_path: Path) -> None:
+    source = tmp_path / "source.txt"
+    source.write_text("马丁先生说：“你好。”", encoding="utf-8")
+    chunk_result = run_chunking_workflow(
+        source,
+        "fixture_project",
+        workspace_root=tmp_path / "interim",
+    )
+    workspace = chunk_result.workspace
+    write_json(
+        workspace.character_registry_path,
+        CharacterRegistryArtifact(
+            project_id="fixture_project",
+            characters=[
+                CharacterRecord(
+                    character_id="character_001",
+                    canonical_name="安德鲁·马丁",
+                    stable_aliases=["安德鲁"],
+                    confidence=0.95,
+                )
+            ],
+        ),
+    )
+    write_json(
+        workspace.context_artifact_path("chunk_0001"),
+        {
+            "project_id": "fixture_project",
+            "chunk_id": "chunk_0001",
+            "llm_provider": "test",
+            "llm_model": "test",
+            "response_source": "response_path",
+            "context": {
+                "scene_summary": "马丁先生向听众问好。",
+                "active_characters": ["安德鲁·马丁"],
+                "aliases_observed": [
+                    {
+                        "text": "马丁先生",
+                        "reference_type": "honorific",
+                        "likely_character_id": "character_001",
+                        "confidence": 0.96,
+                        "review_notes": [],
+                    }
+                ],
+                "current_emotional_state": {},
+                "unresolved_pronouns": [],
+                "important_context": ["马丁先生指安德鲁。"],
+                "confidence": 0.95,
+                "review_notes": [],
+            },
+            "character_registry_updates": [],
+        },
+    )
+    service = SequentialLlmService(
+        [
+            {
+                "segments": [
+                    {
+                        "script": {"narrator": "马丁先生说："},
+                        "confidence": 0.98,
+                    },
+                    {
+                        "script": {"安德鲁·马丁": "“你好。”"},
+                        "confidence": 0.95,
+                    },
+                ]
+            }
+        ]
+    )
+
+    result = run_script_conversion_workflow(
+        workspace.chunk_text_path(0),
+        "fixture_project",
+        "chunk_0001",
+        workspace_root=tmp_path / "interim",
+        llm_service=service,
+    )
+
+    assert result.exact_reconstruction_success is True
+    assert '"stage1_context"' in service.prompts[0]
+    assert '"canonical_name": "安德鲁·马丁"' in service.prompts[0]
 
 
 def test_script_assembly_merges_same_speaker_chunk_boundary(
@@ -1252,10 +1360,14 @@ def test_character_review_add_merge_and_script_reassignment_update_artifacts(
 def test_manual_script_edit_splits_segment_without_renumbering_existing_ids(
     tmp_path: Path,
 ) -> None:
-    workspace = Workspace("fixture_project", root=tmp_path / "interim")
-    workspace.ensure()
     source_text = "甲乙\n\n　　丙丁"
-    write_json(workspace.chunks_path, {"chunks": [{"text": source_text}]})
+    source_path = tmp_path / "source.txt"
+    source_path.write_text(source_text, encoding="utf-8")
+    workspace = run_chunking_workflow(
+        source_path,
+        "fixture_project",
+        workspace_root=tmp_path / "interim",
+    ).workspace
     write_json(
         workspace.character_registry_path,
         CharacterRegistryArtifact(
@@ -1340,9 +1452,13 @@ def test_manual_script_edit_splits_segment_without_renumbering_existing_ids(
 def test_manual_insert_can_reuse_an_existing_script_only_speaker_key(
     tmp_path: Path,
 ) -> None:
-    workspace = Workspace("fixture_project", root=tmp_path / "interim")
-    workspace.ensure()
-    write_json(workspace.chunks_path, {"chunks": [{"text": "abcd"}]})
+    source_path = tmp_path / "source.txt"
+    source_path.write_text("abcd", encoding="utf-8")
+    workspace = run_chunking_workflow(
+        source_path,
+        "fixture_project",
+        workspace_root=tmp_path / "interim",
+    ).workspace
     write_json(
         workspace.character_registry_path,
         CharacterRegistryArtifact(project_id="fixture_project"),

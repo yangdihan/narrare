@@ -82,6 +82,35 @@ def test_script_validation_allows_missing_whitespace_line_breaks_and_punctuation
     assert report.exact_reconstruction_success is True
 
 
+def test_complete_script_content_validation_ignores_stale_source_spans() -> None:
+    source = "甲，\n乙。"
+    segments = [
+        ScriptSegment(
+            segment_id="seg_000001",
+            source_span=SourceSpan(start=0, end=len(source)),
+            script={"narrator": "甲"},
+            confidence=1.0,
+        ),
+        ScriptSegment(
+            segment_id="seg_000002",
+            source_span=SourceSpan(start=len(source), end=len(source)),
+            script={"narrator": "乙"},
+            confidence=1.0,
+        ),
+    ]
+
+    report = validate_script_segments(
+        "fixture_project",
+        "complete",
+        source,
+        segments,
+        validate_source_spans=False,
+    )
+
+    assert report.exact_reconstruction_success is True
+    assert report.errors == []
+
+
 def test_find_content_mismatch_reports_offsets_while_ignoring_formatting() -> None:
     source = "他说，\n\n　　“你好。”"
     reconstructed = "他说，“您好。”"

@@ -1,7 +1,9 @@
 const VIEW_OPTIONS = [
   ["original_text", "Original Text"],
+  ["sampling", "Sampling"],
   ["characters", "Characters"],
   ["scripts", "Scripts"],
+  ["concat", "Concat"],
 ];
 
 const DEFAULT_PROJECT_ID = "bicentennial_man";
@@ -27,7 +29,6 @@ function rememberProjectId(projectId) {
 const state = {
   sourcePath: "",
   projectId: storedProjectId() || DEFAULT_PROJECT_ID,
-  chunkSelection: "all",
   currentJobId: "",
   currentJobOwner: "",
   pollTimer: null,
@@ -54,6 +55,13 @@ const state = {
   scriptSpeakerFilters: {
     left: "",
     right: "",
+  },
+  concat: {
+    loadedProjectId: "",
+    interScriptPauseSeconds: 0.5,
+    narrationMusicBalance: null,
+    backgroundMusicRanges: [],
+    scriptPauseOverrides: [],
   },
 };
 
@@ -118,9 +126,9 @@ async function loadSource(path) {
   const data = await api(`/api/source?path=${encodeURIComponent(path)}`);
   state.sourcePath = data.path;
   state.projectId = el("project-id").value.trim() || state.projectId || DEFAULT_PROJECT_ID;
-  state.chunkSelection = "all";
   clearCharacterEdits();
   clearScriptSpeakerEdits();
+  clearConcatSettings();
   el("project-id").value = state.projectId;
   setStatus("global-status", `${data.character_count} source characters loaded`);
   await refreshPanels();
@@ -139,7 +147,6 @@ async function runChunking(ownerPanel) {
       project_id: state.projectId,
     }),
   });
-  state.chunkSelection = "all";
   setPanelJobStatus(ownerPanel, `${data.chunks.length} chunks written`, 1, 1, false);
   setStatus("global-status", `${data.chunks.length} chunks written`);
   await refreshPanels();
@@ -410,11 +417,124 @@ async function renderPanel(panel) {
 function renderView(payload, panel) {
   if (!payload.available) return emptyState(payload.message);
   if (payload.view_type === "original_text") return renderOriginalText(payload, panel);
+  if (payload.view_type === "sampling") return renderSampling(payload, panel);
   if (payload.view_type === "chunks") return renderChunks(payload, panel);
   if (payload.view_type === "scene_summary") return renderSceneSummary(payload);
   if (payload.view_type === "characters") return renderCharacters(payload, panel);
   if (payload.view_type === "scripts") return renderScripts(payload, panel);
+  if (payload.view_type === "concat") return renderConcat(payload, panel);
   return emptyState("Unsupported view type.");
+}
+
+function renderSampling(payload, panel) {
+  const fragment = document.createDocumentFragment();
+  const card = cardNode("sampling-card");
+  const heading = document.createElement("h3");
+  heading.textContent = "Create voice prompt";
+  const form = document.createElement("form");
+  form.className = "sampling-form";
+
+  const audioLabel = document.createElement("label");
+  audioLabel.textContent = "Audio file";
+  const audioInput = document.createElement("input");
+  audioInput.type = "file";
+  audioInput.accept = ".mp3,.m4a,.wav,audio/mpeg,audio/mp4,audio/wav";
+  audioInput.required = true;
+  audioLabel.appendChild(audioInput);
+
+  const languageLabel = document.createElement("label");
+  languageLabel.textContent = "Language";
+  const language = document.createElement("select");
+  for (const value of [
+    "Chinese",
+    "English",
+    "Japanese",
+    "Korean",
+    "German",
+    "French",
+    "Spanish",
+    "Italian",
+    "Portuguese",
+    "Russian",
+    "Auto",
+  ]) {
+    language.appendChild(new Option(value, value));
+  }
+  languageLabel.appendChild(language);
+
+  const transcriptLabel = document.createElement("label");
+  transcriptLabel.textContent = "Spoken text";
+  const transcript = document.createElement("textarea");
+  transcript.required = true;
+  transcript.rows = 5;
+  transcript.placeholder = "Type the exact words spoken in the reference audio.";
+  transcriptLabel.appendChild(transcript);
+
+  const actions = document.createElement("div");
+  actions.className = "sampling-actions";
+  const submit = document.createElement("button");
+  submit.className = "primary";
+  submit.type = "submit";
+  submit.textContent = "create prompt";
+  const status = document.createElement("span");
+  status.className = "status";
+  actions.append(submit, status);
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const audio = audioInput.files && audioInput.files[0];
+    if (!audio) {
+      status.textContent = "choose an audio file";
+      status.classList.add("error");
+      return;
+    }
+    const parameters = new URLSearchParams({
+      filename: audio.name,
+      language: language.value,
+      transcript: transcript.value.trim(),
+    });
+    submit.disabled = true;
+    status.classList.remove("error");
+    status.textContent = "creating Qwen voice prompt...";
+    try {
+      const response = await fetch("/api/voice-samples?" + parameters, {
+        method: "POST",
+        headers: { "Content-Type": audio.type || "application/octet-stream" },
+        body: audio,
+      });
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}));
+        throw new Error(error.detail || response.statusText);
+      }
+      const result = await response.json();
+      status.textContent = "ready: " + result.profile_id;
+      await refreshPanels();
+    } catch (error) {
+      status.textContent = error.message;
+      status.classList.add("error");
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  form.append(audioLabel, languageLabel, transcriptLabel, actions);
+  card.append(heading, form);
+  fragment.appendChild(card);
+  fragment.appendChild(metaBar(payload.samples.length + " saved voice samples"));
+  for (const sample of payload.samples) {
+    const sampleCard = cardNode("voice-card sampling-saved-sample");
+    const title = document.createElement("h3");
+    title.textContent = sample.name;
+    const details = document.createElement("p");
+    details.className = "muted";
+    details.textContent = sample.language || "No transcript metadata";
+    const text = document.createElement("pre");
+    text.className = "representative-line";
+    text.textContent = sample.transcript || "No transcript metadata";
+    sampleCard.append(title, details, text);
+    fragment.appendChild(sampleCard);
+  }
+  return fragment;
 }
 
 function renderOriginalText(payload, panel) {
@@ -449,13 +569,22 @@ function originalActions(panel) {
     );
   });
 
-  actions.controls.append(chunkButton, overviewButton);
+  const feedButton = document.createElement("button");
+  feedButton.className = "primary";
+  feedButton.type = "button";
+  feedButton.textContent = "feed to LLM";
+  feedButton.addEventListener("click", () => {
+    startStage2(panel, "all").catch((error) =>
+      setPanelJobStatus(panel, error.message, 0, 1, true)
+    );
+  });
+
+  actions.controls.append(chunkButton, overviewButton, feedButton);
   return actions.wrapper;
 }
 
 function renderChunks(payload, panel) {
   const fragment = document.createDocumentFragment();
-  fragment.appendChild(chunkActions(payload, panel));
   const success = payload.validation_report?.exact_reconstruction_success;
   const status = success === true ? "passed" : success === false ? "failed" : "unknown";
   fragment.appendChild(metaBar(`${payload.chunks.length} chunks · validation ${status}`));
@@ -472,44 +601,6 @@ function renderChunks(payload, panel) {
     fragment.appendChild(card);
   }
   return fragment;
-}
-
-function chunkActions(payload, panel) {
-  const actions = panelActions(panel);
-  const label = document.createElement("label");
-  label.textContent = "Chunk";
-  const select = document.createElement("select");
-  const all = document.createElement("option");
-  all.value = "all";
-  all.textContent = "all";
-  select.appendChild(all);
-  for (const chunk of payload.chunks) {
-    const option = document.createElement("option");
-    option.value = chunk.chunk_id;
-    option.textContent = `${chunk.chunk_id} · ${chunk.estimated_tokens} tokens`;
-    select.appendChild(option);
-  }
-  if (!payload.chunks.some((chunk) => chunk.chunk_id === state.chunkSelection)) {
-    state.chunkSelection = "all";
-  }
-  select.value = state.chunkSelection;
-  select.addEventListener("change", (event) => {
-    state.chunkSelection = event.target.value;
-  });
-  label.appendChild(select);
-
-  const feedButton = document.createElement("button");
-  feedButton.className = "primary";
-  feedButton.type = "button";
-  feedButton.textContent = "feed to LLM";
-  feedButton.addEventListener("click", () => {
-    startStage2(panel, select.value).catch((error) =>
-      setPanelJobStatus(panel, error.message, 0, 1, true)
-    );
-  });
-
-  actions.controls.append(label, feedButton);
-  return actions.wrapper;
 }
 
 function panelActions(panel) {
@@ -1327,6 +1418,399 @@ function hasCharacterCurationEdits() {
   );
 }
 
+function renderConcat(payload, panel) {
+  const fragment = document.createDocumentFragment();
+  const segments = payload.segments || [];
+  const files = payload.background_music_files || [];
+  if (!segments.length) return emptyState("No script segments are available to assemble.");
+
+  loadConcatSettings(payload, segments);
+  const validation = validateConcatRanges(segments, files);
+  fragment.appendChild(concatActions(payload, panel, validation));
+  fragment.appendChild(
+    metaBar(`${segments.length} scripts · ${files.length} background music files`)
+  );
+
+  const explanation = cardNode("concat-help");
+  const explanationTitle = document.createElement("h3");
+  explanationTitle.textContent = "Background music ranges";
+  const explanationText = document.createElement("p");
+  explanationText.textContent = "Each range is inclusive: its music loops beneath the selected start and end scripts, including pauses between them. Music fades in over about 10 seconds from its start script, then fades out over about 10 seconds from its end script. Ranges may have gaps, but they cannot overlap.";
+  explanation.append(explanationTitle, explanationText);
+  fragment.appendChild(explanation);
+
+  const pauseLabel = document.createElement("label");
+  pauseLabel.className = "concat-field";
+  pauseLabel.textContent = "Inter-script pause (seconds)";
+  const pauseInput = document.createElement("input");
+  pauseInput.type = "number";
+  pauseInput.min = "0";
+  pauseInput.max = "30";
+  pauseInput.step = "0.1";
+  pauseInput.value = String(state.concat.interScriptPauseSeconds);
+  pauseInput.addEventListener("change", () => {
+    state.concat.interScriptPauseSeconds = Number(pauseInput.value);
+    refreshPanels();
+  });
+  pauseLabel.appendChild(pauseInput);
+  fragment.appendChild(pauseLabel);
+
+  fragment.appendChild(concatBalanceControl());
+  fragment.appendChild(concatCustomPauses(segments));
+
+  const musicSection = document.createElement("section");
+  musicSection.className = "concat-ranges";
+  const heading = document.createElement("h3");
+  heading.textContent = "Looped background music";
+  const rangeList = document.createElement("div");
+  rangeList.className = "concat-range-list";
+  for (const [index, musicRange] of state.concat.backgroundMusicRanges.entries()) {
+    rangeList.appendChild(concatRangeEditor(index, musicRange, segments, files));
+  }
+  const addRange = document.createElement("button");
+  addRange.type = "button";
+  addRange.textContent = "add music range";
+  addRange.disabled = !files.length;
+  addRange.addEventListener("click", () => {
+    state.concat.backgroundMusicRanges.push({
+      music_file: files[0].name,
+      start_segment_id: segments[0].segment_id,
+      end_segment_id: segments[0].segment_id,
+    });
+    refreshPanels();
+  });
+  const empty = document.createElement("p");
+  empty.className = "muted";
+  if (!files.length) {
+    empty.textContent = "Add WAV, FLAC, M4A, MP3, or OGG music files to data/raw/bgm, then refresh this panel.";
+  } else if (!state.concat.backgroundMusicRanges.length) {
+    empty.textContent = "No background music selected. The audiobook will contain narration and pauses only.";
+  }
+  musicSection.append(heading, rangeList, addRange, empty);
+  fragment.appendChild(musicSection);
+
+  if (validation) {
+    const error = document.createElement("p");
+    error.className = "status error concat-validation";
+    error.textContent = validation;
+    fragment.appendChild(error);
+  }
+
+  if (payload.final_audiobook_url) {
+    const finalCard = cardNode("concat-final-audio");
+    const finalTitle = document.createElement("h3");
+    finalTitle.textContent = "Latest final audiobook";
+    const player = document.createElement("audio");
+    player.controls = true;
+    player.preload = "none";
+    player.src = payload.final_audiobook_url;
+    finalCard.append(finalTitle, player);
+    fragment.appendChild(finalCard);
+  }
+  return fragment;
+}
+
+function concatActions(payload, panel, validation) {
+  const actions = panelActions(panel);
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "primary";
+  button.textContent = "concat audiobook";
+  button.disabled = Boolean(validation) || Boolean(state.currentJobId);
+  button.addEventListener("click", async () => {
+    state.projectId = el("project-id").value.trim();
+    if (!state.projectId) return;
+    button.disabled = true;
+    try {
+      const job = await api(
+        `/api/projects/${encodeURIComponent(state.projectId)}/audio/assembly-jobs`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            inter_script_pause_seconds: Number(state.concat.interScriptPauseSeconds),
+            narration_music_balance: Number(state.concat.narrationMusicBalance),
+            background_music_ranges: state.concat.backgroundMusicRanges,
+            script_pause_overrides: state.concat.scriptPauseOverrides,
+          }),
+        }
+      );
+      startPolling(job, panel);
+    } catch (error) {
+      button.disabled = false;
+      setPanelJobStatus(panel, error.message, 0, 1, true);
+    }
+  });
+  actions.controls.append(button);
+  return actions.wrapper;
+}
+
+function loadConcatSettings(payload, segments) {
+  if (state.concat.loadedProjectId === payload.project_id) return;
+  const saved = payload.saved_settings || {};
+  const segmentIdAt = (index) => segments[index]?.segment_id || "";
+  const currentSegmentIds = new Set(segments.map((segment) => segment.segment_id));
+  state.concat = {
+    loadedProjectId: payload.project_id,
+    interScriptPauseSeconds: Number.isFinite(Number(saved.inter_script_pause_seconds))
+      ? Number(saved.inter_script_pause_seconds)
+      : Number(payload.default_inter_script_pause_seconds || 0.5),
+    narrationMusicBalance: Number.isFinite(Number(saved.narration_music_balance))
+      ? Number(saved.narration_music_balance)
+      : Number(payload.default_narration_music_balance ?? 50),
+    backgroundMusicRanges: (saved.background_music_ranges || [])
+      .map((range) => ({
+        music_file: range.music_file,
+        start_segment_id: currentSegmentIds.has(range.start_segment_id)
+          ? range.start_segment_id
+          : segmentIdAt(range.start_script_index),
+        end_segment_id: currentSegmentIds.has(range.end_segment_id)
+          ? range.end_segment_id
+          : segmentIdAt(range.end_script_index),
+      }))
+      .filter((range) => range.start_segment_id && range.end_segment_id),
+    scriptPauseOverrides: (saved.script_pause_overrides || [])
+      .map((pause) => ({
+        after_segment_id: currentSegmentIds.has(pause.after_segment_id)
+          ? pause.after_segment_id
+          : segmentIdAt(pause.after_script_index),
+        pause_seconds: Number(pause.pause_seconds),
+      }))
+      .filter((pause) => pause.after_segment_id),
+  };
+}
+
+function concatBalanceControl() {
+  const section = cardNode("concat-balance");
+  const heading = document.createElement("h3");
+  heading.textContent = "Narration / music balance";
+  const description = document.createElement("p");
+  description.className = "muted";
+  const control = document.createElement("label");
+  control.className = "concat-balance-control";
+  const endpoints = document.createElement("span");
+  endpoints.className = "concat-balance-endpoints";
+  const narrationEnd = document.createElement("span");
+  narrationEnd.textContent = "Narration forward";
+  const musicEnd = document.createElement("span");
+  musicEnd.textContent = "Music forward";
+  endpoints.append(narrationEnd, musicEnd);
+  const input = document.createElement("input");
+  input.type = "range";
+  input.min = "0";
+  input.max = "100";
+  input.step = "1";
+  input.value = String(state.concat.narrationMusicBalance);
+  const updateDescription = () => {
+    description.textContent = concatBalanceDescription(Number(input.value));
+  };
+  input.addEventListener("input", () => {
+    state.concat.narrationMusicBalance = Number(input.value);
+    updateDescription();
+  });
+  input.addEventListener("change", () => refreshPanels());
+  updateDescription();
+  control.append(endpoints, input);
+  section.append(heading, description, control);
+  return section;
+}
+
+function concatBalanceDescription(balance) {
+  if (balance === 0) return "Background music muted — narration only.";
+  if (balance <= 33) return "Narration strongly leads; music stays very subtle.";
+  if (balance <= 66) return "Narration leads with a gentle music bed (the default).";
+  if (balance <= 85) return "Music is more present while narration remains clear.";
+  return "Music is prominent; use with care for dialogue-heavy sections.";
+}
+
+function concatCustomPauses(segments) {
+  const section = document.createElement("section");
+  section.className = "concat-pauses";
+  const heading = document.createElement("h3");
+  heading.textContent = "Custom pauses";
+  const description = document.createElement("p");
+  description.className = "muted";
+  description.textContent = "Each custom pause replaces the default after one script. A pause after the final script creates a music-only outro when its BGM range includes that script.";
+  const list = document.createElement("div");
+  list.className = "concat-pause-list";
+  for (const [index, pause] of state.concat.scriptPauseOverrides.entries()) {
+    list.appendChild(concatPauseEditor(index, pause, segments));
+  }
+  const add = document.createElement("button");
+  add.type = "button";
+  add.textContent = "add custom pause";
+  add.disabled = segments.length < 2;
+  add.addEventListener("click", () => {
+    state.concat.scriptPauseOverrides.push({
+      after_segment_id: segments[0].segment_id,
+      pause_seconds: Number(state.concat.interScriptPauseSeconds),
+    });
+    refreshPanels();
+  });
+  section.append(heading, description, list, add);
+  return section;
+}
+
+function concatPauseEditor(index, pause, segments) {
+  const row = document.createElement("div");
+  row.className = "concat-pause";
+  const afterLabel = document.createElement("label");
+  afterLabel.textContent = "After script";
+  const afterSelect = document.createElement("select");
+  appendOptions(afterSelect, segments, pause.after_segment_id, segmentOption);
+  afterSelect.addEventListener("change", () => {
+    updateConcatPause(index, { after_segment_id: afterSelect.value });
+  });
+  afterLabel.appendChild(afterSelect);
+  const durationLabel = document.createElement("label");
+  durationLabel.textContent = "Pause (seconds)";
+  const duration = document.createElement("input");
+  duration.type = "number";
+  duration.min = "0";
+  duration.max = "30";
+  duration.step = "0.1";
+  duration.value = String(pause.pause_seconds);
+  duration.addEventListener("change", () => {
+    updateConcatPause(index, { pause_seconds: Number(duration.value) });
+  });
+  durationLabel.appendChild(duration);
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.textContent = "remove";
+  remove.addEventListener("click", () => {
+    state.concat.scriptPauseOverrides.splice(index, 1);
+    refreshPanels();
+  });
+  row.append(afterLabel, durationLabel, remove);
+  return row;
+}
+
+function concatRangeEditor(index, musicRange, segments, files) {
+  const card = cardNode("concat-range");
+  const title = document.createElement("h4");
+  title.textContent = `Range ${index + 1}`;
+  const controls = document.createElement("div");
+  controls.className = "concat-range-controls";
+
+  const musicLabel = document.createElement("label");
+  musicLabel.textContent = "Music";
+  const musicSelect = document.createElement("select");
+  appendOptions(musicSelect, files, musicRange.music_file, (file) => ({
+    value: file.name,
+    label: file.name,
+  }));
+  musicSelect.addEventListener("change", () => {
+    updateConcatRange(index, { music_file: musicSelect.value });
+  });
+  musicLabel.appendChild(musicSelect);
+
+  const startLabel = document.createElement("label");
+  startLabel.textContent = "Start script";
+  const startSelect = document.createElement("select");
+  appendOptions(startSelect, segments, musicRange.start_segment_id, segmentOption);
+  startSelect.addEventListener("change", () => {
+    updateConcatRange(index, { start_segment_id: startSelect.value });
+  });
+  startLabel.appendChild(startSelect);
+
+  const endLabel = document.createElement("label");
+  endLabel.textContent = "End script";
+  const endSelect = document.createElement("select");
+  appendOptions(endSelect, segments, musicRange.end_segment_id, segmentOption);
+  endSelect.addEventListener("change", () => {
+    updateConcatRange(index, { end_segment_id: endSelect.value });
+  });
+  endLabel.appendChild(endSelect);
+
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.textContent = "remove";
+  remove.addEventListener("click", () => {
+    state.concat.backgroundMusicRanges.splice(index, 1);
+    refreshPanels();
+  });
+  controls.append(musicLabel, startLabel, endLabel, remove);
+  card.append(title, controls);
+  return card;
+}
+
+function appendOptions(select, values, selectedValue, optionBuilder) {
+  for (const value of values) {
+    const option = optionBuilder(value);
+    select.appendChild(new Option(option.label, option.value));
+  }
+  select.value = selectedValue;
+  if (select.value !== selectedValue && select.options.length) {
+    select.value = select.options[0].value;
+  }
+}
+
+function segmentOption(segment) {
+  const preview = segment.text_preview ? ` · ${segment.text_preview}` : "";
+  return {
+    value: segment.segment_id,
+    label: `${segment.segment_id} · ${segment.speaker}${preview}`,
+  };
+}
+
+function updateConcatRange(index, update) {
+  state.concat.backgroundMusicRanges[index] = {
+    ...state.concat.backgroundMusicRanges[index],
+    ...update,
+  };
+  refreshPanels();
+}
+
+function updateConcatPause(index, update) {
+  state.concat.scriptPauseOverrides[index] = {
+    ...state.concat.scriptPauseOverrides[index],
+    ...update,
+  };
+  refreshPanels();
+}
+
+function validateConcatRanges(segments, files) {
+  const fileNames = new Set(files.map((file) => file.name));
+  const positions = new Map(segments.map((segment, index) => [segment.segment_id, index]));
+  const ranges = [];
+  for (const musicRange of state.concat.backgroundMusicRanges) {
+    if (!fileNames.has(musicRange.music_file)) return `Music file not found: ${musicRange.music_file}`;
+    const start = positions.get(musicRange.start_segment_id);
+    const end = positions.get(musicRange.end_segment_id);
+    if (start === undefined || end === undefined) return "Each music range must use current script segments.";
+    if (start > end) return "A music range cannot end before it starts.";
+    ranges.push({ start, end, musicRange });
+  }
+  ranges.sort((left, right) => left.start - right.start || left.end - right.end);
+  for (let index = 1; index < ranges.length; index += 1) {
+    if (ranges[index].start <= ranges[index - 1].end) {
+      return "Background music ranges cannot overlap; leave a gap or make the ranges adjacent.";
+    }
+  }
+  const pause = Number(state.concat.interScriptPauseSeconds);
+  if (!Number.isFinite(pause) || pause < 0 || pause > 30) {
+    return "Inter-script pause must be between 0 and 30 seconds.";
+  }
+  const balance = Number(state.concat.narrationMusicBalance);
+  if (!Number.isInteger(balance) || balance < 0 || balance > 100) {
+    return "Narration / music balance must be between 0 and 100.";
+  }
+  const pauseScripts = new Set();
+  for (const customPause of state.concat.scriptPauseOverrides) {
+    if (!positions.has(customPause.after_segment_id)) {
+      return "Each custom pause must use a current script.";
+    }
+    if (pauseScripts.has(customPause.after_segment_id)) {
+      return "Only one custom pause can follow each script.";
+    }
+    const customSeconds = Number(customPause.pause_seconds);
+    if (!Number.isFinite(customSeconds) || customSeconds < 0 || customSeconds > 30) {
+      return "Each custom pause must be between 0 and 30 seconds.";
+    }
+    pauseScripts.add(customPause.after_segment_id);
+  }
+  return "";
+}
+
 function renderScripts(payload, panel) {
   const fragment = document.createDocumentFragment();
   const report = payload.validation_report;
@@ -1612,11 +2096,11 @@ function scriptEditToolbar(payload, panel) {
     status.classList.remove("error");
     status.textContent = "repairing spans...";
     try {
-      await api(`/api/projects/${encodeURIComponent(payload.project_id)}/script-edits`, {
-        method: "POST",
-        body: JSON.stringify({ updates: [], inserts: [] }),
-      });
-      status.textContent = "source spans repaired";
+      await api(
+        `/api/projects/${encodeURIComponent(payload.project_id)}/script-source-spans/repair`,
+        { method: "POST" }
+      );
+      status.textContent = "source snapshot refreshed and spans repaired";
       await refreshPanels();
     } catch (error) {
       repairButton.disabled = false;
@@ -1715,6 +2199,16 @@ function clearScriptSpeakerEdits() {
   state.scriptSpeakerEdits = {
     updates: {},
     inserts: [],
+  };
+}
+
+function clearConcatSettings() {
+  state.concat = {
+    loadedProjectId: "",
+    interScriptPauseSeconds: 0.5,
+    narrationMusicBalance: null,
+    backgroundMusicRanges: [],
+    scriptPauseOverrides: [],
   };
 }
 
@@ -2165,9 +2659,9 @@ document.addEventListener("DOMContentLoaded", () => {
     stopGlobalPlayback();
     state.projectId = event.target.value.trim();
     rememberProjectId(state.projectId);
-    state.chunkSelection = "all";
     clearCharacterEdits();
     clearScriptSpeakerEdits();
+    clearConcatSettings();
     await refreshPanels();
     await resumeActiveTtsJob();
   });

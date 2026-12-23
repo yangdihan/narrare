@@ -32,7 +32,6 @@ except ImportError:
     try:
         from flash_attn.flash_attn_interface import flash_attn_unpadded_func as flash_attn_varlen_func
     except ImportError:
-        print("\n********\nWarning: flash-attn is not installed. Will only run the manual PyTorch version. Please install flash-attn for faster inference.\n********\n ")
         flash_attn_varlen_func = None
 
 
@@ -178,15 +177,15 @@ class MultiHeadAttention(nn.Module):
         k = self.key(x)
         v = self.value(x)
         
-        if self.use_flash_attention:
-            if flash_attn_varlen_func is None:
-                x = self.qkv_attention_manual(q, k, v, cu_seqlens=cu_seqlens)
-            else:
-                if q.dtype not in [torch.float16, torch.bfloat16]:
-                    x = self.qkv_attention_manual(q, k, v, cu_seqlens=cu_seqlens)
-                    self.use_flash_attention = False
-                else:
-                    x = self.qkv_flash_attention(q, k, v, cu_seqlens=cu_seqlens)
+        if (
+            self.use_flash_attention
+            and flash_attn_varlen_func is not None
+            and q.device.type == "cuda"
+            and q.dtype in [torch.float16, torch.bfloat16]
+        ):
+            x = self.qkv_flash_attention(q, k, v, cu_seqlens=cu_seqlens)
+        elif self.use_flash_attention:
+            x = self.qkv_attention_sdpa(q, k, v, cu_seqlens=cu_seqlens)
         else:
             x = self.qkv_attention_manual(q, k, v, cu_seqlens=cu_seqlens)
 
@@ -195,7 +194,7 @@ class MultiHeadAttention(nn.Module):
 
     def qkv_flash_attention(
         self, q: Tensor, k: Tensor, v: Tensor, cu_seqlens=None
-    ):
+    ) -> Tensor:
         n_ctx, n_state = q.shape
         # scale = (n_state // self.n_head) ** -0.25
         q = q.view(n_ctx, self.n_head, -1)# (batch_size, seqlen, nheads, headdim)
@@ -213,39 +212,31 @@ class MultiHeadAttention(nn.Module):
 
     def qkv_attention_manual(
         self, q: Tensor, k: Tensor, v: Tensor, cu_seqlens: Tensor
-    ):
-        n_ctx, n_state = q.shape
+    ) -> Tensor:
+        q_padded, k_padded, v_padded, seqlens, n_state = self._pad_qkv(
+            q,
+            k,
+            v,
+            cu_seqlens,
+        )
         head_dim = n_state // self.n_head
         scale = head_dim ** -0.5
 
-        q = q.view(n_ctx, self.n_head, head_dim)
-        k = k.view(n_ctx, self.n_head, head_dim)
-        v = v.view(n_ctx, self.n_head, head_dim)
-
-        seqlens = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
         batch_size = len(seqlens)
         max_seqlen = max(seqlens)
 
-        q_padded = torch.zeros(batch_size, max_seqlen, self.n_head, head_dim, dtype=q.dtype, device=q.device)
-        k_padded = torch.zeros_like(q_padded)
-        v_padded = torch.zeros_like(q_padded)
-
-        for i in range(batch_size):
-            start_idx = cu_seqlens[i]
-            end_idx = cu_seqlens[i+1]
-            seq_len = seqlens[i]
-            q_padded[i, :seq_len] = q[start_idx:end_idx]
-            k_padded[i, :seq_len] = k[start_idx:end_idx]
-            v_padded[i, :seq_len] = v[start_idx:end_idx]
-        
-        q_padded = q_padded.transpose(1, 2)
-        k_padded = k_padded.transpose(1, 2)
-        v_padded = v_padded.transpose(1, 2)
-
-        attn_mask = torch.arange(max_seqlen, device=q.device)[None, :] < torch.tensor(seqlens, device=q.device)[:, None]
-        attn_mask = attn_mask.unsqueeze(1).unsqueeze(2)
-
-        attn_mask = attn_mask.masked_fill(attn_mask == 0, -torch.finfo(q.dtype).max)
+        valid_keys = torch.arange(max_seqlen, device=q.device)[None, :] < torch.tensor(
+            seqlens,
+            device=q.device,
+        )[:, None]
+        attn_mask = torch.zeros(
+            batch_size,
+            1,
+            1,
+            max_seqlen,
+            dtype=q.dtype,
+            device=q.device,
+        ).masked_fill(~valid_keys[:, None, None, :], -torch.finfo(q.dtype).max)
 
         attn_scores = torch.matmul(q_padded, k_padded.transpose(-2, -1)) * scale
         attn_scores = attn_scores + attn_mask
@@ -257,9 +248,108 @@ class MultiHeadAttention(nn.Module):
 
         output_packed = torch.cat([context[i, :seqlens[i]] for i in range(batch_size)], dim=0)
 
-        assert output_packed.shape == (n_ctx, n_state)
+        assert output_packed.shape == (q.shape[0], n_state)
         
         return output_packed
+
+    def qkv_attention_sdpa(
+        self, q: Tensor, k: Tensor, v: Tensor, cu_seqlens: Tensor
+    ) -> Tensor:
+        n_ctx, n_state = q.shape
+        head_dim = n_state // self.n_head
+        seqlens = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+        if len(set(seqlens)) == 1:
+            batch_size = len(seqlens)
+            sequence_length = seqlens[0]
+            q_padded = q.view(
+                batch_size,
+                sequence_length,
+                self.n_head,
+                head_dim,
+            ).transpose(1, 2)
+            k_padded = k.view(
+                batch_size,
+                sequence_length,
+                self.n_head,
+                head_dim,
+            ).transpose(1, 2)
+            v_padded = v.view(
+                batch_size,
+                sequence_length,
+                self.n_head,
+                head_dim,
+            ).transpose(1, 2)
+            context = F.scaled_dot_product_attention(
+                q_padded,
+                k_padded,
+                v_padded,
+                dropout_p=0.0,
+            )
+            return context.transpose(1, 2).contiguous().view(n_ctx, n_state)
+
+        q_padded, k_padded, v_padded, seqlens, n_state = self._pad_qkv(
+            q,
+            k,
+            v,
+            cu_seqlens,
+        )
+        max_seqlen = max(seqlens)
+        valid_keys = torch.arange(max_seqlen, device=q.device)[None, :] < torch.tensor(
+            seqlens,
+            device=q.device,
+        )[:, None]
+        context = F.scaled_dot_product_attention(
+            q_padded,
+            k_padded,
+            v_padded,
+            attn_mask=valid_keys[:, None, None, :],
+            dropout_p=0.0,
+        )
+        context = context.transpose(1, 2).contiguous()
+        output_packed = torch.cat(
+            [context[index, :seq_len] for index, seq_len in enumerate(seqlens)],
+            dim=0,
+        ).view(q.shape[0], n_state)
+        return output_packed
+
+    def _pad_qkv(
+        self, q: Tensor, k: Tensor, v: Tensor, cu_seqlens: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, list[int], int]:
+        n_ctx, n_state = q.shape
+        head_dim = n_state // self.n_head
+        q = q.view(n_ctx, self.n_head, head_dim)
+        k = k.view(n_ctx, self.n_head, head_dim)
+        v = v.view(n_ctx, self.n_head, head_dim)
+        seqlens = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+        batch_size = len(seqlens)
+        max_seqlen = max(seqlens)
+
+        q_padded = torch.zeros(
+            batch_size,
+            max_seqlen,
+            self.n_head,
+            head_dim,
+            dtype=q.dtype,
+            device=q.device,
+        )
+        k_padded = torch.zeros_like(q_padded)
+        v_padded = torch.zeros_like(q_padded)
+
+        start_idx = 0
+        for index, seq_len in enumerate(seqlens):
+            end_idx = start_idx + seq_len
+            q_padded[index, :seq_len] = q[start_idx:end_idx]
+            k_padded[index, :seq_len] = k[start_idx:end_idx]
+            v_padded[index, :seq_len] = v[start_idx:end_idx]
+            start_idx = end_idx
+
+        return (
+            q_padded.transpose(1, 2),
+            k_padded.transpose(1, 2),
+            v_padded.transpose(1, 2),
+            seqlens,
+            n_state,
+        )
 
 
 class ResidualAttentionBlock(nn.Module):

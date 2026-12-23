@@ -1,14 +1,35 @@
 import json
+import math
+import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
+import soundfile as sf
 from fastapi.testclient import TestClient
 
 from core.models.voice import VoiceInventoryArtifact, VoiceProfile
+from core.pipeline.chunking import run_chunking_workflow
 from storage.json_store import write_json
 from storage.workspace import Workspace
 from ui.web.app import create_app
+
+
+class _WebPromptAdapter:
+    def create_voice_prompt(
+        self,
+        *,
+        sample_path: str | Path,
+        transcript: str,
+        output_path: str | Path,
+        x_vector_only_mode: bool = False,
+    ) -> Path:
+        output = Path(output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"prompt")
+        return output
 
 
 def _wait_for_job(client: TestClient, job_id: str) -> dict:
@@ -84,9 +105,11 @@ def test_web_template_keeps_actions_panel_owned() -> None:
     assert 'id="generate-all-button"' in template
     assert 'id="play-all-button"' in template
     assert 'id="global-audio-player"' in template
+    assert "app.js?v=sampling-voice-prompts-1" in template
     assert "chunk it" in script
     assert "overview chunks" in script
     assert "feed to LLM" in script
+    assert 'startStage2(panel, "all")' in script
     assert "auto unify characters" in script
     assert "generate sample" in script
     assert "Rename" in script
@@ -94,14 +117,65 @@ def test_web_template_keeps_actions_panel_owned() -> None:
     assert "Original sample" in script
     assert "Generated sample" in script
     assert "sample-button" in script
-    assert 'all.textContent = "all"' in script
     assert "/audio/jobs/active" in script
     assert "resumeActiveTtsJob" in script
     assert "narrare.projectId" in script
     assert "/audio/playlist" in script
     assert "startGlobalAudioGeneration" in script
     assert "startGlobalPlayback" in script
+    assert "/script-source-spans/repair" in script
+    assert '"concat", "Concat"' in script
+    assert "concat audiobook" in script
+    assert "Narration / music balance" in script
+    assert "add custom pause" in script
+    assert "saved_settings" in script
+    assert "/audio/assembly-jobs" in script
+    assert '"sampling", "Sampling"' in script
+    assert "create prompt" in script
+    assert "/api/voice-samples" in script
     assert "characterAudioGenerationFooter" not in script
+
+
+def test_web_sampling_upload_creates_inventory_prompt_and_transcript(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    inventory_path = tmp_path / "voices" / "voice_profiles.json"
+    app = create_app(
+        raw_dir=tmp_path / "raw",
+        workspace_root=tmp_path / "interim",
+        voice_inventory_path=inventory_path,
+    )
+    monkeypatch.setattr(
+        "ui.web.app._tts_adapter",
+        lambda request: _WebPromptAdapter(),
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/voice-samples",
+        params={
+            "filename": "sample voice.m4a",
+            "language": "English",
+            "transcript": "This is the reference line.",
+        },
+        content=b"audio bytes",
+        headers={"Content-Type": "audio/mp4"},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert Path(result["sample_path"]).name == "sample voice.m4a"
+    assert Path(result["sample_path"]).read_bytes() == b"audio bytes"
+    assert Path(result["prompt_path"]).name == "sample voice.pt"
+    assert Path(result["prompt_path"]).read_bytes() == b"prompt"
+    metadata = json.loads(Path(result["transcript_path"]).read_text(encoding="utf-8"))
+    assert metadata["language"] == "English"
+    assert metadata["transcript"] == "This is the reference line."
+    sampling = client.get("/api/projects/fixture_project/views/sampling").json()
+    assert sampling["samples"][0]["name"] == "sample voice.m4a"
+    characters = client.get("/api/projects/fixture_project/views/characters").json()
+    assert characters["voice_profiles"][0]["display_name"] == "sample voice"
 
 
 def test_web_reports_active_tts_job_for_page_reload(tmp_path: Path) -> None:
@@ -116,9 +190,7 @@ def test_web_reports_active_tts_job_for_page_reload(tmp_path: Path) -> None:
         active_job.current_chunk_id = "seg_000006"
 
     app.state.jobs.update(job.job_id, mark_running)
-    active = client.get(
-        "/api/projects/fixture_project/audio/jobs/active"
-    ).json()["job"]
+    active = client.get("/api/projects/fixture_project/audio/jobs/active").json()["job"]
     assert active["job_id"] == job.job_id
     assert active["status"] == "running"
     assert active["total_segments"] == 12
@@ -128,9 +200,76 @@ def test_web_reports_active_tts_job_for_page_reload(tmp_path: Path) -> None:
         job.job_id,
         lambda completed_job: setattr(completed_job, "status", "complete"),
     )
-    assert client.get(
-        "/api/projects/fixture_project/audio/jobs/active"
-    ).json() == {"job": None}
+    assert client.get("/api/projects/fixture_project/audio/jobs/active").json() == {
+        "job": None
+    }
+
+
+def test_segment_audio_take_jobs_run_serially_in_submission_order(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        raw_dir=tmp_path / "raw",
+        workspace_root=tmp_path / "interim",
+        tts_adapter_name="dummy",
+    )
+    client = TestClient(app)
+    first_started = threading.Event()
+    release_first = threading.Event()
+    state_lock = threading.Lock()
+    calls: list[str] = []
+    active_count = 0
+    max_active_count = 0
+
+    def fake_generate_audio_take(
+        project_id: str,
+        segment_id: str,
+        **_kwargs,
+    ) -> SimpleNamespace:
+        nonlocal active_count, max_active_count
+        assert project_id == "fixture_project"
+        with state_lock:
+            calls.append(segment_id)
+            active_count += 1
+            max_active_count = max(max_active_count, active_count)
+            take_number = len(calls)
+        try:
+            if segment_id == "seg_000001":
+                first_started.set()
+                assert release_first.wait(timeout=5)
+            return SimpleNamespace(
+                output_path=str(tmp_path / f"{segment_id}.wav"),
+                take_number=take_number,
+            )
+        finally:
+            with state_lock:
+                active_count -= 1
+
+    monkeypatch.setattr("ui.web.app.generate_audio_take", fake_generate_audio_take)
+
+    first = client.post(
+        "/api/projects/fixture_project/audio/segment-jobs",
+        json={"segment_id": "seg_000001"},
+    ).json()
+    assert first_started.wait(timeout=2)
+    second = client.post(
+        "/api/projects/fixture_project/audio/segment-jobs",
+        json={"segment_id": "seg_000002"},
+    ).json()
+
+    try:
+        second_status = client.get(f"/api/jobs/{second['job_id']}").json()
+        assert second_status["status"] == "queued"
+        assert calls == ["seg_000001"]
+        assert max_active_count == 1
+    finally:
+        release_first.set()
+
+    assert _wait_for_job(client, first["job_id"])["status"] == "complete"
+    assert _wait_for_job(client, second["job_id"])["status"] == "complete"
+    assert calls == ["seg_000001", "seg_000002"]
+    assert max_active_count == 1
 
 
 def test_web_api_lists_loads_and_chunks_source(tmp_path: Path) -> None:
@@ -163,9 +302,14 @@ def test_web_api_lists_loads_and_chunks_source(tmp_path: Path) -> None:
     options = client.get("/api/projects/fixture_project/artifact-options").json()
     assert [option["id"] for option in options["views"]] == [
         "original_text",
+        "sampling",
         "characters",
         "scripts",
+        "concat",
     ]
+    assert next(
+        option for option in options["views"] if option["id"] == "sampling"
+    )["available"] is True
 
     original_view = client.get(
         "/api/projects/fixture_project/views/original_text",
@@ -412,9 +556,7 @@ def test_web_stage3_auto_unify_characters_job(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    scripts_before = client.get(
-        "/api/projects/fixture_project/views/scripts"
-    ).json()
+    scripts_before = client.get("/api/projects/fixture_project/views/scripts").json()
     assert scripts_before["stage3_enabled"] is True
 
     job = client.post(
@@ -430,9 +572,7 @@ def test_web_stage3_auto_unify_characters_job(tmp_path: Path) -> None:
     assert status["status"] == "complete"
     assert status["completed_segments"] == 1
     assert status["artifact_path"].endswith("complete_key_reviewed_script.json")
-    scripts_after = client.get(
-        "/api/projects/fixture_project/views/scripts"
-    ).json()
+    scripts_after = client.get("/api/projects/fixture_project/views/scripts").json()
     assert scripts_after["segments"][0]["speaker"] == "安德鲁·马丁"
 
 
@@ -454,7 +594,7 @@ def test_web_voice_assignment_view_preview_and_audio_job(tmp_path: Path) -> None
     write_json(
         inventory_path,
         VoiceInventoryArtifact(
-            created_at=datetime.now(timezone.utc),
+            created_at=datetime.now(UTC),
             voice_root=str(inventory_path.parent),
             profiles=[
                 VoiceProfile(
@@ -590,15 +730,110 @@ def test_web_voice_assignment_view_preview_and_audio_job(tmp_path: Path) -> None
     ] == [[3], [1]]
     assert regenerated["segments"][0]["stale_audio_take_count"] == 2
 
-    playlist = client.get(
-        "/api/projects/fixture_project/audio/playlist"
-    ).json()
+    playlist = client.get("/api/projects/fixture_project/audio/playlist").json()
     assert playlist["ready"] is True
     assert [item["segment_id"] for item in playlist["items"]] == [
         segment["segment_id"] for segment in regenerated["segments"]
     ]
     assert [item["take_number"] for item in playlist["items"]] == [3, 1]
     assert playlist["missing_segment_ids"] == []
+
+    bgm_dir = raw_dir / "bgm"
+    bgm_dir.mkdir()
+    sample_rate = 24_000
+    time_axis = np.arange(sample_rate // 4, dtype=np.float32) / sample_rate
+    sf.write(
+        bgm_dir / "ambient.wav",
+        0.2 * np.sin(2 * math.pi * 110 * time_axis),
+        sample_rate,
+        subtype="PCM_16",
+    )
+    (bgm_dir / "ambient.m4a").write_bytes(b"m4a placeholder")
+    concat_view = client.get("/api/projects/fixture_project/views/concat").json()
+    assert concat_view["available"] is True
+    assert concat_view["default_inter_script_pause_seconds"] == 0.5
+    assert concat_view["default_narration_music_balance"] == 50
+    assert concat_view["saved_settings"] is None
+    assert [item["name"] for item in concat_view["background_music_files"]] == [
+        "ambient.m4a",
+        "ambient.wav",
+    ]
+    segment_ids = [segment["segment_id"] for segment in concat_view["segments"]]
+
+    overlapping = client.post(
+        "/api/projects/fixture_project/audio/assembly-jobs",
+        json={
+            "inter_script_pause_seconds": 0.5,
+            "background_music_ranges": [
+                {
+                    "music_file": "ambient.wav",
+                    "start_segment_id": segment_ids[0],
+                    "end_segment_id": segment_ids[1],
+                },
+                {
+                    "music_file": "ambient.wav",
+                    "start_segment_id": segment_ids[1],
+                    "end_segment_id": segment_ids[1],
+                },
+            ],
+        },
+    )
+    assert overlapping.status_code == 400
+    assert "must not overlap" in overlapping.json()["detail"]
+
+    assembly_job = client.post(
+        "/api/projects/fixture_project/audio/assembly-jobs",
+        json={
+            "inter_script_pause_seconds": 0.5,
+            "narration_music_balance": 75,
+            "background_music_ranges": [
+                {
+                    "music_file": "ambient.wav",
+                    "start_segment_id": segment_ids[0],
+                    "end_segment_id": segment_ids[1],
+                }
+            ],
+            "script_pause_overrides": [
+                {
+                    "after_segment_id": segment_ids[0],
+                    "pause_seconds": 0.8,
+                }
+            ],
+        },
+    ).json()
+    assembly_status = _wait_for_job(client, assembly_job["job_id"])
+    assert assembly_status["phase"] == "assembly"
+    assert assembly_status["status"] == "complete"
+
+    concat_view = client.get("/api/projects/fixture_project/views/concat").json()
+    assert concat_view["final_audiobook_url"]
+    assert client.get(concat_view["final_audiobook_url"]).status_code == 200
+    assert concat_view["final_manifest"]["inter_script_pause_seconds"] == 0.5
+    assert concat_view["final_manifest"]["target_active_rms_dbfs"] == -20.0
+    assert concat_view["final_manifest"]["background_music_gain_db"] == -20.0
+    assert concat_view["final_manifest"]["narration_music_balance"] == 75
+    assert concat_view["final_manifest"]["background_music_fade_seconds"] == 10.0
+    assert len(concat_view["final_manifest"]["background_music_ranges"]) == 1
+    assert concat_view["final_manifest"]["script_pause_overrides"] == [
+        {"after_segment_id": segment_ids[0], "pause_seconds": 0.8}
+    ]
+    assert concat_view["saved_settings"]["narration_music_balance"] == 75
+    assert concat_view["saved_settings"]["background_music_ranges"] == [
+        {
+            "music_file": "ambient.wav",
+            "start_segment_id": segment_ids[0],
+            "end_segment_id": segment_ids[1],
+            "start_script_index": 0,
+            "end_script_index": 1,
+        }
+    ]
+    assert concat_view["saved_settings"]["script_pause_overrides"] == [
+        {
+            "after_segment_id": segment_ids[0],
+            "after_script_index": 0,
+            "pause_seconds": 0.8,
+        }
+    ]
 
 
 def test_web_qwen_generation_is_disabled_until_cli_ready(
@@ -694,6 +929,93 @@ def test_script_endpoint_marks_bad_segment_red_payload(tmp_path: Path) -> None:
     )
 
 
+def test_repair_source_spans_refreshes_snapshot_and_clears_typo_error(
+    tmp_path: Path,
+) -> None:
+    workspace_root = tmp_path / "interim"
+    source_path = tmp_path / "source.txt"
+    source_path.write_text("甲十乙", encoding="utf-8")
+    result = run_chunking_workflow(
+        source_path,
+        "fixture_project",
+        workspace_root=workspace_root,
+    )
+    workspace = result.workspace
+    write_json(
+        workspace.script_artifact_path("complete"),
+        {
+            "project_id": "fixture_project",
+            "chunk_id": "complete",
+            "chunk_source_path": str(workspace.chunks_path),
+            "chunk_sha256": "stale",
+            "llm_provider": "test",
+            "llm_model": "test",
+            "response_source": "assembled",
+            "processed_chunk_count": 1,
+            "segments": [
+                {
+                    "segment_id": "seg_000001",
+                    "source_span": {"start": 0, "end": 2},
+                    "script": {"narrator": "甲"},
+                    "confidence": 1.0,
+                    "review_notes": ["Human corrected source typo."],
+                },
+                {
+                    "segment_id": "seg_000002",
+                    "source_span": {"start": 2, "end": 3},
+                    "script": {"narrator": "乙"},
+                    "confidence": 1.0,
+                    "review_notes": [],
+                },
+            ],
+        },
+    )
+    write_json(
+        workspace.script_validation_report_path("complete"),
+        {
+            "project_id": "fixture_project",
+            "chunk_id": "complete",
+            "exact_reconstruction_success": False,
+            "segment_count": 2,
+            "source_character_count": 3,
+            "reconstructed_character_count": 2,
+            "source_hash": "stale",
+            "reconstructed_hash": "stale",
+            "errors": [
+                "seg_000001 script content does not match source span",
+            ],
+        },
+    )
+    source_path.write_text("甲乙", encoding="utf-8")
+
+    app = create_app(raw_dir=tmp_path, workspace_root=workspace_root)
+    client = TestClient(app)
+    before_repair = client.get("/api/projects/fixture_project/views/scripts").json()
+    assert before_repair["validation_report"]["exact_reconstruction_success"] is True
+    assert all(
+        segment["validation_status"] == "passed"
+        for segment in before_repair["segments"]
+    )
+
+    response = client.post("/api/projects/fixture_project/script-source-spans/repair")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["validation_report"]["exact_reconstruction_success"] is True
+    assert all(
+        segment["validation_status"] == "passed" for segment in payload["segments"]
+    )
+    assert [segment["source_span"] for segment in payload["segments"]] == [
+        {"start": 0, "end": 1},
+        {"start": 1, "end": 2},
+    ]
+    chunks = json.loads(workspace.chunks_path.read_text(encoding="utf-8"))
+    assert "".join(chunk["text"] for chunk in chunks["chunks"]) == "甲乙"
+    manifest = json.loads(workspace.source_manifest_path.read_text(encoding="utf-8"))
+    assert manifest["character_count"] == 2
+    assert workspace.chunk_text_path(0).read_text(encoding="utf-8") == "甲乙"
+
+
 def test_panel_views_return_context_characters_and_scripts(tmp_path: Path) -> None:
     app = create_app(raw_dir=tmp_path / "raw", workspace_root=tmp_path / "interim")
     client = TestClient(app)
@@ -716,7 +1038,7 @@ def test_panel_views_return_context_characters_and_scripts(tmp_path: Path) -> No
                 "current_emotional_state": {},
                 "unresolved_pronouns": [],
                 "important_context": ["开场对话。"],
-                        "confidence": 0.9,
+                "confidence": 0.9,
                 "review_notes": [],
             },
             "character_registry_updates": [],
@@ -857,12 +1179,13 @@ def test_characters_curation_endpoint_removes_character_confirmation_gate(
 ) -> None:
     app = create_app(raw_dir=tmp_path / "raw", workspace_root=tmp_path / "interim")
     client = TestClient(app)
-    workspace = Workspace("fixture_project", root=tmp_path / "interim")
-    workspace.ensure()
-    write_json(
-        workspace.chunks_path,
-        {"chunks": [{"chunk_id": "chunk_0001", "text": "abcd"}]},
-    )
+    source_path = tmp_path / "source.txt"
+    source_path.write_text("abcd", encoding="utf-8")
+    workspace = run_chunking_workflow(
+        source_path,
+        "fixture_project",
+        workspace_root=tmp_path / "interim",
+    ).workspace
     write_json(
         workspace.character_registry_path,
         {
@@ -892,7 +1215,9 @@ def test_characters_curation_endpoint_removes_character_confirmation_gate(
             "context": {
                 "active_characters": ["Alice", "Bob"],
                 "aliases_observed": [],
-                "unresolved_pronouns": [{"text": "she", "candidates": ["Alice", "Bob"]}],
+                "unresolved_pronouns": [
+                    {"text": "she", "candidates": ["Alice", "Bob"]}
+                ],
             },
         },
     )
@@ -956,9 +1281,9 @@ def test_characters_curation_endpoint_removes_character_confirmation_gate(
         },
     )
     assert response.status_code == 200
-    assert [character["canonical_name"] for character in response.json()["characters"]] == [
-        "Alice"
-    ]
+    assert [
+        character["canonical_name"] for character in response.json()["characters"]
+    ] == ["Alice"]
     assert "confirmed" not in response.json()["characters"][0]
 
     scripts = client.get("/api/projects/fixture_project/views/scripts").json()
