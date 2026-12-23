@@ -50,7 +50,8 @@ main {
 
 button,
 select,
-input {
+input,
+textarea {
   min-height: 36px;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -84,7 +85,8 @@ label {
 }
 
 select,
-input {
+input,
+textarea {
   min-width: 180px;
   padding: 0 9px;
   text-transform: none;
@@ -213,6 +215,43 @@ progress {
 
 .panel-actions progress {
   width: 140px;
+}
+
+.sampling-card {
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.sampling-card h3 {
+  margin: 0 0 10px;
+  font-size: 14px;
+}
+
+.sampling-form {
+  display: grid;
+  gap: 12px;
+}
+
+.sampling-form textarea {
+  width: 100%;
+  min-height: 108px;
+  padding: 9px;
+  resize: vertical;
+  text-transform: none;
+}
+
+.sampling-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.sampling-actions .status {
+  margin: 0;
 }
 
 .concat-help,

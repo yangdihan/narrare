@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 import threading
 import uuid
 from collections.abc import Callable
@@ -79,6 +80,10 @@ from core.pipeline.voice_assignment import (
     select_audio_take,
     selected_audio_take_numbers,
 )
+from core.pipeline.voice_sampling import (
+    SUPPORTED_SAMPLE_SUFFIXES,
+    create_qwen_voice_sample,
+)
 from core.validation.script_integrity import (
     normalize_content_text,
     validate_script_segments,
@@ -92,6 +97,7 @@ BASE_DIR = Path(__file__).resolve().parent
 
 VIEW_OPTIONS = [
     {"id": "original_text", "label": "Original Text"},
+    {"id": "sampling", "label": "Sampling"},
     {"id": "characters", "label": "Characters"},
     {"id": "scripts", "label": "Scripts"},
     {"id": "concat", "label": "Concat"},
@@ -377,6 +383,7 @@ def create_app(
     app.state.jobs = JobRegistry()
     app.state.audio_generation_queue = SerialAudioGenerationQueue()
     app.state.tts_adapter_name = tts_adapter_name
+    app.state.voice_root = app.state.voice_inventory_path.parent
 
     templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
     app.mount(
@@ -478,6 +485,8 @@ def create_app(
 
         if view_type == "original_text":
             return _original_text_view(project_id, resolved_source_path)
+        if view_type == "sampling":
+            return _sampling_view(request)
         if view_type == "chunks":
             return _chunks_view(workspace)
         if view_type == "scene_summary":
@@ -489,6 +498,47 @@ def create_app(
         if view_type == "concat":
             return _concat_view(request, workspace)
         raise HTTPException(status_code=404, detail="unknown view type")
+
+    @app.post("/api/voice-samples")
+    async def create_voice_sample_endpoint(
+        request: Request,
+        filename: str = Query(..., min_length=1),
+        language: str = Query(..., min_length=1),
+        transcript: str = Query(..., min_length=1),
+    ) -> dict[str, Any]:
+        suffix = Path(filename).suffix.lower()
+        if suffix not in SUPPORTED_SAMPLE_SUFFIXES:
+            raise HTTPException(
+                status_code=400,
+                detail="audio sample must be an MP3, M4A, or WAV file",
+            )
+        content = await request.body()
+        if not content:
+            raise HTTPException(status_code=400, detail="audio sample is empty")
+        voice_root = _state_path(request, "voice_root")
+        voice_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=voice_root,
+            prefix=".upload-",
+            suffix=suffix,
+            delete=False,
+        ) as handle:
+            temporary_path = Path(handle.name)
+            handle.write(content)
+        try:
+            return create_qwen_voice_sample(
+                uploaded_audio_path=temporary_path,
+                original_filename=filename,
+                transcript=transcript,
+                language=language,
+                voice_root=voice_root,
+                voice_inventory_path=_state_path(request, "voice_inventory_path"),
+                adapter=_tts_adapter(request),
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
     @app.post("/api/stage1/jobs")
     def start_stage1_job(
@@ -1604,6 +1654,33 @@ def _characters_view(request: Request, workspace: Workspace) -> dict[str, Any]:
     }
 
 
+def _sampling_view(request: Request) -> dict[str, Any]:
+    voice_root = _state_path(request, "voice_root")
+    samples_dir = voice_root / "samples"
+    samples = []
+    if samples_dir.exists():
+        for sample_path in sorted(samples_dir.iterdir()):
+            if sample_path.suffix.lower() not in SUPPORTED_SAMPLE_SUFFIXES:
+                continue
+            transcript_path = sample_path.with_suffix(sample_path.suffix + ".json")
+            transcript_data = _read_json(transcript_path) if transcript_path.exists() else {}
+            samples.append(
+                {
+                    "name": sample_path.name,
+                    "sample_path": str(sample_path),
+                    "prompt_path": str(voice_root / "prompts" / f"{sample_path.stem}.pt"),
+                    "transcript": transcript_data.get("transcript"),
+                    "language": transcript_data.get("language"),
+                }
+            )
+    return {
+        "view_type": "sampling",
+        "available": True,
+        "samples": samples,
+        "supported_formats": ["MP3", "M4A", "WAV"],
+    }
+
+
 def _scripts_view(
     workspace: Workspace,
     chunk_id: str | None,
@@ -2053,7 +2130,7 @@ def _read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-BACKGROUND_MUSIC_EXTENSIONS = frozenset({".wav", ".flac", ".mp3", ".ogg"})
+BACKGROUND_MUSIC_EXTENSIONS = frozenset({".wav", ".flac", ".m4a", ".mp3", ".ogg"})
 DEFAULT_NARRATION_MUSIC_BALANCE = 50
 
 
@@ -2115,9 +2192,7 @@ def _resolve_background_music_ranges(
     request: Request,
     payload: AudioAssemblyJobRequest,
 ) -> list[BackgroundMusicRange]:
-    files = {
-        item["name"]: item["path"] for item in _background_music_files(request)
-    }
+    files = {item["name"]: item["path"] for item in _background_music_files(request)}
     ranges = []
     for selection in payload.background_music_ranges:
         music_path = files.get(selection.music_file)
@@ -2369,6 +2444,8 @@ def _view_available(
     *,
     source_path: Path | None,
 ) -> bool:
+    if view_type == "sampling":
+        return True
     if view_type == "original_text":
         return source_path is not None and source_path.exists()
     if view_type == "chunks":

@@ -17,6 +17,21 @@ from storage.workspace import Workspace
 from ui.web.app import create_app
 
 
+class _WebPromptAdapter:
+    def create_voice_prompt(
+        self,
+        *,
+        sample_path: str | Path,
+        transcript: str,
+        output_path: str | Path,
+        x_vector_only_mode: bool = False,
+    ) -> Path:
+        output = Path(output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"prompt")
+        return output
+
+
 def _wait_for_job(client: TestClient, job_id: str) -> dict:
     status = {}
     for _ in range(30):
@@ -90,10 +105,11 @@ def test_web_template_keeps_actions_panel_owned() -> None:
     assert 'id="generate-all-button"' in template
     assert 'id="play-all-button"' in template
     assert 'id="global-audio-player"' in template
-    assert "app.js?v=source-span-refresh-2" in template
+    assert "app.js?v=sampling-voice-prompts-1" in template
     assert "chunk it" in script
     assert "overview chunks" in script
     assert "feed to LLM" in script
+    assert 'startStage2(panel, "all")' in script
     assert "auto unify characters" in script
     assert "generate sample" in script
     assert "Rename" in script
@@ -101,7 +117,6 @@ def test_web_template_keeps_actions_panel_owned() -> None:
     assert "Original sample" in script
     assert "Generated sample" in script
     assert "sample-button" in script
-    assert 'all.textContent = "all"' in script
     assert "/audio/jobs/active" in script
     assert "resumeActiveTtsJob" in script
     assert "narrare.projectId" in script
@@ -115,7 +130,52 @@ def test_web_template_keeps_actions_panel_owned() -> None:
     assert "add custom pause" in script
     assert "saved_settings" in script
     assert "/audio/assembly-jobs" in script
+    assert '"sampling", "Sampling"' in script
+    assert "create prompt" in script
+    assert "/api/voice-samples" in script
     assert "characterAudioGenerationFooter" not in script
+
+
+def test_web_sampling_upload_creates_inventory_prompt_and_transcript(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    inventory_path = tmp_path / "voices" / "voice_profiles.json"
+    app = create_app(
+        raw_dir=tmp_path / "raw",
+        workspace_root=tmp_path / "interim",
+        voice_inventory_path=inventory_path,
+    )
+    monkeypatch.setattr(
+        "ui.web.app._tts_adapter",
+        lambda request: _WebPromptAdapter(),
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/voice-samples",
+        params={
+            "filename": "sample voice.m4a",
+            "language": "English",
+            "transcript": "This is the reference line.",
+        },
+        content=b"audio bytes",
+        headers={"Content-Type": "audio/mp4"},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert Path(result["sample_path"]).name == "sample voice.m4a"
+    assert Path(result["sample_path"]).read_bytes() == b"audio bytes"
+    assert Path(result["prompt_path"]).name == "sample voice.pt"
+    assert Path(result["prompt_path"]).read_bytes() == b"prompt"
+    metadata = json.loads(Path(result["transcript_path"]).read_text(encoding="utf-8"))
+    assert metadata["language"] == "English"
+    assert metadata["transcript"] == "This is the reference line."
+    sampling = client.get("/api/projects/fixture_project/views/sampling").json()
+    assert sampling["samples"][0]["name"] == "sample voice.m4a"
+    characters = client.get("/api/projects/fixture_project/views/characters").json()
+    assert characters["voice_profiles"][0]["display_name"] == "sample voice"
 
 
 def test_web_reports_active_tts_job_for_page_reload(tmp_path: Path) -> None:
@@ -242,10 +302,14 @@ def test_web_api_lists_loads_and_chunks_source(tmp_path: Path) -> None:
     options = client.get("/api/projects/fixture_project/artifact-options").json()
     assert [option["id"] for option in options["views"]] == [
         "original_text",
+        "sampling",
         "characters",
         "scripts",
         "concat",
     ]
+    assert next(
+        option for option in options["views"] if option["id"] == "sampling"
+    )["available"] is True
 
     original_view = client.get(
         "/api/projects/fixture_project/views/original_text",
@@ -684,13 +748,15 @@ def test_web_voice_assignment_view_preview_and_audio_job(tmp_path: Path) -> None
         sample_rate,
         subtype="PCM_16",
     )
+    (bgm_dir / "ambient.m4a").write_bytes(b"m4a placeholder")
     concat_view = client.get("/api/projects/fixture_project/views/concat").json()
     assert concat_view["available"] is True
     assert concat_view["default_inter_script_pause_seconds"] == 0.5
     assert concat_view["default_narration_music_balance"] == 50
     assert concat_view["saved_settings"] is None
     assert [item["name"] for item in concat_view["background_music_files"]] == [
-        "ambient.wav"
+        "ambient.m4a",
+        "ambient.wav",
     ]
     segment_ids = [segment["segment_id"] for segment in concat_view["segments"]]
 
@@ -924,18 +990,14 @@ def test_repair_source_spans_refreshes_snapshot_and_clears_typo_error(
 
     app = create_app(raw_dir=tmp_path, workspace_root=workspace_root)
     client = TestClient(app)
-    before_repair = client.get(
-        "/api/projects/fixture_project/views/scripts"
-    ).json()
+    before_repair = client.get("/api/projects/fixture_project/views/scripts").json()
     assert before_repair["validation_report"]["exact_reconstruction_success"] is True
     assert all(
         segment["validation_status"] == "passed"
         for segment in before_repair["segments"]
     )
 
-    response = client.post(
-        "/api/projects/fixture_project/script-source-spans/repair"
-    )
+    response = client.post("/api/projects/fixture_project/script-source-spans/repair")
 
     assert response.status_code == 200
     payload = response.json()
