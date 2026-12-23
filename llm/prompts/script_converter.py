@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-
 SYSTEM_PROMPT = """You are converting novel text into structured audiobook script IR.
 
 Return valid JSON only. Do not wrap JSON in Markdown.
@@ -20,11 +19,20 @@ def build_script_converter_user_prompt(
     chunk_id: str,
     chunk_text: str,
     previous_segments: list[dict[str, Any]] | None = None,
+    stage1_context: dict[str, Any] | None = None,
 ) -> str:
     metadata = {
         "chunk_id": chunk_id,
         "previous_segments": previous_segments or [],
     }
+    if stage1_context is not None:
+        metadata["stage1_context"] = stage1_context
+    stage1_rules = ""
+    if stage1_context is not None:
+        stage1_rules = """- Use Stage 1 context only to resolve speaker identity and aliases.
+- Prefer a stable speaker name from known_characters when the evidence supports it.
+- Never copy scene summaries, character metadata, or inferred prose into a script value.
+"""
     schema = {
         "segments": [
             {
@@ -58,7 +66,7 @@ SEGMENTATION RULES:
 - Omit whitespace-only and punctuation-only spans.
 - Use "narrator" for narration, actions, descriptions, attribution tags, and speech tags.
 - Use the inferred raw character name for quoted spoken or thought text.
-- Use "unknown_speaker" when speaker identity is not confidently known.
+{stage1_rules}- Use "unknown_speaker" when speaker identity is not confidently known.
 - The source chunk is the only source for script values.
 - Do not output character_id values as speaker keys.
 - Do not globally normalize aliases.
@@ -104,6 +112,7 @@ def build_script_repair_user_prompt(
     prefix_segments: list[dict[str, Any]] | None = None,
     suffix_segments: list[dict[str, Any]] | None = None,
     reason: str,
+    stage1_context: dict[str, Any] | None = None,
 ) -> str:
     metadata = {
         "chunk_id": chunk_id,
@@ -112,6 +121,14 @@ def build_script_repair_user_prompt(
         "prefix_context_segments": prefix_segments or [],
         "suffix_context_segments": suffix_segments or [],
     }
+    if stage1_context is not None:
+        metadata["stage1_context"] = stage1_context
+    stage1_rules = ""
+    if stage1_context is not None:
+        stage1_rules = """- Use Stage 1 context only to resolve speaker identity and aliases.
+- Prefer a stable speaker name from known_characters when the evidence supports it.
+- Never copy scene summaries, character metadata, or inferred prose into a script value.
+"""
     schema = {
         "segments": [
             {
@@ -147,7 +164,7 @@ REPAIR RULES:
 - Omit whitespace-only and punctuation-only spans.
 - Use "narrator" for narration, actions, descriptions, attribution tags, and speech tags.
 - Use the inferred raw character name for quoted spoken or thought text.
-- Use "unknown_speaker" when speaker identity is not confidently known.
+{stage1_rules}- Use "unknown_speaker" when speaker identity is not confidently known.
 - Never use attribution phrases such as "他说", "她说", "他说道", or "她问道" as speaker keys.
 - Split narration before and after quoted speech.
 - Preserve short narration such as "他说" or "他问道" as narrator text.

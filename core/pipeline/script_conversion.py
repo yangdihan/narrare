@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-import time
-from typing import Callable
 
 from config.loader import load_config
 from config.models import AppConfig
-from core.ir.script_builder import derive_script_segments, merge_consecutive_same_speaker
+from core.ir.script_builder import (
+    derive_script_segments,
+    merge_consecutive_same_speaker,
+)
 from core.ir.script_repair import (
     RepairDiagnosis,
     RepairSpan,
@@ -20,6 +23,7 @@ from core.models.ir import (
     ScriptConverterResponse,
     ScriptSegment,
 )
+from core.pipeline.chunk_context_profiler import build_stage1_context_hint
 from core.validation.script_integrity import (
     find_content_mismatch,
     sha256_text,
@@ -28,8 +32,8 @@ from core.validation.script_integrity import (
 from llm.json_utils import parse_json_object_response
 from llm.prompts.script_converter import (
     SYSTEM_PROMPT,
-    build_script_repair_user_prompt,
     build_script_converter_user_prompt,
+    build_script_repair_user_prompt,
 )
 from llm.schemas import LlmCompletion
 from llm.service import LlmService
@@ -87,6 +91,12 @@ def run_script_conversion_workflow(
 
     chunk_started_at = time.monotonic()
     response_source = "response_path" if response_path else "llm"
+    stage1_hint = build_stage1_context_hint(
+        project_id,
+        chunk_id,
+        workspace_root=workspace_root,
+    )
+    stage1_context = stage1_hint.model_dump() if stage1_hint is not None else None
     _emit_progress(
         progress_callback,
         ScriptProgress(
@@ -104,6 +114,7 @@ def run_script_conversion_workflow(
         chunk_id=chunk_id,
         chunk_text=chunk_text_value,
         previous_segments=[],
+        stage1_context=stage1_context,
     )
     segments = _convert_script_chunk(
         project_id=project_id,
@@ -119,6 +130,7 @@ def run_script_conversion_workflow(
         progress_callback=progress_callback,
         chunk_started_at=chunk_started_at,
         enable_shrinking_retry=enable_shrinking_retry and response_path is None,
+        stage1_context=stage1_context,
     )
 
     artifact = ScriptArtifact(
@@ -203,6 +215,7 @@ def _convert_script_chunk(
     progress_callback: ProgressCallback | None,
     chunk_started_at: float,
     enable_shrinking_retry: bool,
+    stage1_context: dict[str, object] | None,
 ) -> list[ScriptSegment]:
     last_errors: list[str] = []
     attempts = 1 if response_path else max_retries
@@ -339,6 +352,7 @@ def _convert_script_chunk(
                     progress_callback=progress_callback,
                     chunk_started_at=chunk_started_at,
                     repair_diagnosis=repair_diagnosis,
+                    stage1_context=stage1_context,
                 )
                 if repaired_segments is not None:
                     segments = repaired_segments
@@ -417,6 +431,7 @@ def _run_shrinking_repair(
     progress_callback: ProgressCallback | None,
     chunk_started_at: float,
     repair_diagnosis: RepairDiagnosis,
+    stage1_context: dict[str, object] | None,
 ) -> list[ScriptSegment] | None:
     diagnosis = repair_diagnosis
 
@@ -444,6 +459,7 @@ def _run_shrinking_repair(
             prefix_segments=_segment_context(diagnosis.prefix_segments[-3:]),
             suffix_segments=_segment_context(diagnosis.suffix_segments[:3]),
             reason=diagnosis.span.reason,
+            stage1_context=stage1_context,
         )
         try:
             completion = llm_service.complete_json(system_prompt, repair_prompt)
@@ -556,7 +572,9 @@ def _run_shrinking_repair(
                     "start": diagnosis.span.start,
                     "end": diagnosis.span.end,
                 },
-                "repair_segments": [segment.model_dump() for segment in repair_segments],
+                "repair_segments": [
+                    segment.model_dump() for segment in repair_segments
+                ],
                 "assembled_segments": [
                     segment.model_dump() for segment in assembled_segments
                 ],
@@ -646,7 +664,9 @@ def _write_failed_chunk_report(
     )
     report.errors.extend(errors)
     report.exact_reconstruction_success = False
-    write_json(workspace.script_attempt_validation_report_path(chunk_id, attempt), report)
+    write_json(
+        workspace.script_attempt_validation_report_path(chunk_id, attempt), report
+    )
 
 
 def _locate_merged_content_mismatch(
