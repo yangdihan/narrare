@@ -308,6 +308,10 @@ Only then should individual pipeline stages migrate to different models, and onl
 
 ---
 
+# Codex-native Stage 0–3
+
+The [Agentic Script V2 contract](docs/agentic-script.md) defines the Codex-native route, exact source annotation, and portability. It provides the same downstream production interface as the API route described below.
+
 # Artifact Model
 
 Narrare should store every important intermediate artifact.

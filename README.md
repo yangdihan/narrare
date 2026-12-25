@@ -152,6 +152,37 @@ Audiobook
 
 ---
 
+# Agentic Novel-to-Script (Stage 0–3)
+
+Open this repository in a fresh Codex session and invoke the repository skill.
+
+> Use $narrare-novel-to-script to complete Stage 0–3 for `/path/to/novel.txt`, project ID `my_novel`.
+
+Codex discovers the Skill through `.agents/skills/narrare-novel-to-script`. The active model reads the novel, chooses review units, and prepares the source annotations. The deterministic CLI can run without API credentials or a TTS model.
+
+```sh
+.venv/bin/python -m cli.agentic --project data/interim/my_novel init /path/to/novel.txt
+# Or import EPUB body text into a new project
+.venv/bin/python -m cli.agentic --project data/interim/my_epub init /path/to/novel.epub
+.venv/bin/python -m cli.agentic --project data/interim/my_novel status
+# After the Skill records all annotation and review checkpoints
+.venv/bin/python -m cli.agentic --project data/interim/my_novel publish
+.venv/bin/python -m cli.agentic --project data/interim/my_novel validate
+```
+
+Stage 0–3 removes line breaks from Script text. Source spans still cover the original file exactly. `init` snapshots the source. For EPUB, the snapshot is the extracted body text in reading order. EPUB footnotes, endnotes, and their reference links are skipped when the book marks them structurally. Visually formatted notes without these markers may remain. Copying the project to another machine still only requires the Script and its TXT snapshot. The Skill handles annotation, review, and publication. `status` reports checkpoint progress and stale reviews. `validate` verifies an already published Script. In a new Codex session, ask the Skill to resume the same project ID and keep the `agentic_work/` folder available.
+
+To move a reviewed Script from macOS to Windows, copy `agentic_script.json` and `source.txt` into `data\interim\my_novel\` in the Windows checkout. You can validate the transfer and launch Narrare from PowerShell.
+
+```powershell
+.\.venv\Scripts\python.exe -m cli.agentic --project data\interim\my_novel validate
+.\.venv\Scripts\python.exe -m uvicorn ui.web.app:app --host 127.0.0.1 --port 8000
+```
+
+Open Narrare at `http://127.0.0.1:8000`, enter `my_novel` in **Project ID**, and open **Characters** or **Scripts**. Import Windows-local `.pt` prompts with `.\.venv\Scripts\python.exe -m cli.main voice-import --prompt-source-dir "C:\path\to\prompts"` or create them in **Sampling**. Assign and save each observed character-age voice in **Characters**. Use the usual **generate all**, individual take selection, and **Concat** controls. The published Script opens directly without a raw source selection.
+
+The [Agentic Script contract](docs/agentic-script.md) covers format, review, recovery, and evaluation. The API route below retains its existing artifact format and workflow. Use a distinct project ID for each route.
+
 # Running The Current Pipeline
 
 Set the project ID first. This must match the folder under `data/interim/`.

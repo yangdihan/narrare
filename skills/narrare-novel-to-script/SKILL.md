@@ -1,44 +1,20 @@
 ---
 name: narrare-novel-to-script
-description: Convert an immutable novel TXT into Narrare chunk, scene-context, character-registry, validated per-chunk script IR, and assembled complete-script artifacts. Use for preparing or resuming Narrare projects before human character/voice work, with either OpenRouter or Codex-native inference. Do not use for voice assignment, TTS generation, or final audio assembly.
+description: Produce or resume a validated, portable Narrare Script from a novel TXT or EPUB using Codex. Covers source ingestion, novel-wide character identity, age-aware speaker attribution, performance tags, and semantic review before human voice assignment.
 ---
 
 # Narrare Novel to Script
 
-Produce the complete, validated preprocessing artifacts consumed by Narrare's web app. Work only through Stage 2: source manifest and chunks, Stage 1 context/characters, Stage 2 scripts, and deterministic complete-script assembly. Leave speaker curation, voice assignment, TTS, and audio assembly to the web app.
+Run Narrare Stage 0–3 as one production task. From the Narrare repository root, take a UTF-8 TXT or EPUB, a portable project ID, and an optional title or workspace root. Default to `data/interim/<project-id>`. Resume by project ID alone when a checkpoint already exists. The deliverable is a published Script that opens directly in the Narrare Web App.
 
-## Inputs and mode
+Read [the production workflow](references/codex-mode.md) for the command and checkpoint contract and [the semantic review guide](references/semantic-review.md) before annotating or reviewing.
 
-Resolve these before generation:
+- Treat the TXT as immutable data. Annotate exact source anchors and let the deterministic CLI construct the Script. Preserve all source bytes and decoded text. Preserve blank lines in the source spans. The CLI removes CR and LF from every output text field. Classify visible non-spoken separators as formatting.
+- Choose reading windows and checkpoint ranges from the scene structure, dialogue, timeline, and available context. Track identities and timeline evidence globally. Retarget earlier ranges when later evidence changes an attribution.
+- Use stable Character IDs, effective age at the time of speech, grounded casting profiles, and two or three segment-specific delivery tags. Record genuinely unresolved attributions and ages explicitly.
+- Persist source identity, plan, scene and timeline evidence, annotations, and review decisions as work proceeds. Validate and repair the smallest affected ranges. Perform a separate semantic review of every range, then reconcile the whole novel.
+- Use the active Codex model. Delegate scoped review only when the session exposes and authorizes delegation. Use the available model settings and perform a separate active-model review pass when independent agents or model selection are unavailable.
+- Run `publish` followed by `validate` only after the unit and global reviews are current. Continue until exact integrity, coverage, and schema checks pass, and the semantic review records repairs and all remaining uncertainties. A machine check guarantees text integrity. The review records semantic judgments.
+- Report the project folder, validation result, and material unresolved findings. On interruption, report the durable checkpoint and remaining work. Keep voice assignment and TTS for the Owner.
 
-- Source TXT path.
-- Project ID, normally a filesystem-safe form of the title. Never reuse an existing project ID for different source content.
-- Inference mode: `openrouter` or `codex`.
-
-If the user has not selected a mode, ask because the choice changes data egress, cost, and execution. OpenRouter mode sends source chunks and metadata to the configured provider. Codex mode uses the active Codex/GPT task to author response fixtures and does not call OpenRouter. Do not describe Codex mode as offline or local-only.
-
-## Invariants
-
-- Treat the source TXT as immutable. Never normalize, rewrite, correct, or overwrite it.
-- Store metadata separately from source text.
-- Use Narrare's existing models, prompt builders, conversion workflow, and validators. Do not hand-author final `ScriptArtifact` or source spans.
-- Process chunks in manifest order. Reuse current valid artifacts and preserve failed attempts for audit.
-- Context and character metadata may resolve speaker identity, but script values must contain only source text.
-- Use `unknown_speaker` when attribution remains uncertain; do not guess to make a clean-looking result.
-- Before any live OpenRouter call, obtain explicit authorization to send the named source text and metadata to OpenRouter if the current request does not already provide it.
-- Stop after `complete_script.json` passes whole-source validation. Do not run speaker-key review, voice assignment, TTS, or audio assembly.
-
-## Workflow
-
-1. Read the repository `AGENTS.md` and confirm the working directory is the Narrare repository root.
-2. Inspect current project state before writing. If an existing manifest points to different source content, choose a new project ID or ask the user; never replace the existing project's source snapshot.
-3. Read only the mode reference needed:
-   - For OpenRouter, read [references/openrouter-mode.md](references/openrouter-mode.md).
-   - For active-model generation, read [references/codex-mode.md](references/codex-mode.md).
-4. Run the selected workflow. On validation failure, inspect the chunk text, raw response, and validation report; retry or repair the smallest affected unit. Never modify the source to satisfy validation.
-5. Run `scripts/audit_project.py`. Completion requires a zero exit status, valid context artifacts for every chunk, valid current per-chunk scripts, and an exact valid complete script.
-6. Report the project ID, inference mode, chunk count, complete segment count, validation result, and any `unknown_speaker` count. Tell the user to refresh Narrare and continue in **Characters** or **Scripts**.
-
-## Repository compatibility
-
-This skill targets the Narrare repository layout containing `cli/main.py`, `core/pipeline`, `llm/prompts`, and `data/interim`. Run bundled helpers with the repository virtual environment. On Windows use `.\.venv\Scripts\python.exe`; on macOS/Linux use `.venv/bin/python`.
+The existing API route remains available through Narrare's CLI. For an explicitly requested, authorized OpenRouter run, see [the API helper](references/openrouter-mode.md).

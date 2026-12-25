@@ -1,66 +1,80 @@
-# Codex-native mode
+# Production workflow
 
-Use this mode when the user wants the active Codex/GPT model to reason over one chunk at a time and create reproducible response fixtures without calling OpenRouter.
+Run from the Narrare repository root. Use a Python environment with Pydantic 2. The CLI can run without a model installation, CUDA, or provider credentials.
 
-Codex mode still processes source text in the active Codex task. It is not an offline mode.
-
-## Prepare chunks
-
-For a new project, run Narrare's chunker:
-
-```powershell
-.\.venv\Scripts\python.exe -m cli.main chunk <source.txt> --project-id <project-id>
+```sh
+.venv/bin/python -m cli.agentic --project data/interim/<id> init <novel.txt-or-epub>
+.venv/bin/python -m cli.agentic --project data/interim/<id> status
 ```
 
-If the project exists, compare the source manifest and chunk reconstruction before doing anything. Never rechunk different content into the same project ID.
+In the commands below, `agentic` stands for `python -m cli.agentic --project data/interim/<id>` with the appropriate Python executable. Each project directory name must be the lowercase portable project ID. Use `init <novel.txt-or-epub> --title "Novel title"` if a display title is supplied. Repeating `init` checks that the original bytes and project identity agree. Use `status` directly when resuming without the original input path. Keep one writer for checkpoint updates. Delegated readers can produce separate findings for the main agent to ingest.
 
-## Stage 1: context and characters
+## Read and plan
 
-Process chunk IDs in `chunks.json` order. For each chunk:
+`agentic lines 1 25` returns numbered, exact source records as JSON. The UTF-8 output uses JSON escaping for CRLF and other control characters. Decode the JSON strings to read each record. Source records follow CRLF, LF, and CR line breaks. Very long lines are subdivided for navigation. The numbers are record identifiers. Use the returned record text when selecting anchors.
 
-1. Render the exact Stage 1 prompt using the current accumulated registry:
+Survey the novel's structure and establish variable-sized units. Group coherent scenes where the context fits. Keep dense exchanges or overlapping timelines in smaller units, and consult wider windows where necessary. Keep offsets implicit in an ordered JSON plan.
 
-   ```powershell
-   .\.venv\Scripts\python.exe <skill-dir>\scripts\render_prompt.py context --project-id <project-id> --chunk-id <chunk-id>
-   ```
-
-2. Use the active model to produce only the JSON object requested by that prompt. Keep evidence text short and copied from the source. Prefer `proposed_character_id` for a new identity and an existing `character_id` only when the accumulated registry supports it.
-3. Save the response as `data/interim/<project-id>/agent_responses/context/<chunk-id>_response.json` using `apply_patch`.
-4. Validate and ingest it:
-
-   ```powershell
-   .\.venv\Scripts\python.exe <skill-dir>\scripts\ingest_context_response.py <response.json> --project-id <project-id> --chunk-id <chunk-id>
-   ```
-
-This writes the standard context artifact, raw response, and incrementally merged `characters.json`. If validation fails, correct the response fixture; never change the source.
-
-## Stage 2: scripts
-
-For each chunk without a current valid script artifact:
-
-1. Render the exact prompt, which includes the chunk's Stage 1 scene and character hint:
-
-   ```powershell
-   .\.venv\Scripts\python.exe <skill-dir>\scripts\render_prompt.py script --project-id <project-id> --chunk-id <chunk-id>
-   ```
-
-2. Produce only the requested JSON. Segment narration and speech, copy script values from the source, and use metadata only for attribution.
-3. Save each version as `data/interim/<project-id>/agent_responses/script/<chunk-id>_attempt_<NN>_response.json`.
-4. Let Narrare derive spans, segment IDs, merged narration, and validation reports:
-
-   ```powershell
-   .\.venv\Scripts\python.exe -m cli.main script-convert "data\interim\<project-id>\chunks\<chunk-id>.txt" --project-id <project-id> --chunk-id <chunk-id> --response-path <response.json>
-   ```
-
-If validation fails, read the generated attempt report and source chunk. Correct only the mismatched or incorrectly attributed response segments in a new versioned fixture, then rerun the same chunk. Do not hand-edit derived script artifacts.
-
-## Assemble and audit
-
-After every chunk passes:
-
-```powershell
-.\.venv\Scripts\python.exe -m cli.main script-assemble --project-id <project-id>
-.\.venv\Scripts\python.exe <skill-dir>\scripts\audit_project.py --project-id <project-id>
+```json
+[
+  {"start_line": 1, "context": "Harbor framing scene. Track the shopkeeper's identity."},
+  {"start_line": 9, "context": "Childhood flashback. Read the preceding frame for the timeline cue."}
+]
 ```
 
-Do not proceed to voice assignment or TTS. Leave uncertain speakers marked for human review in the web app.
+`agentic plan plan.json` validates and persists the complete partition. Use the unit keys returned by `status`. A unit ends immediately before the next start or at EOF. Reading windows may cross units. Put working evidence, unresolved hypotheses, handoffs, and review notes under `agentic_work/` in clearly named files. Preserve evidence for consequential decisions before moving on.
+
+## Track identities and annotate
+
+Save a character array with `agentic registry characters-input.json`. Use `[]` when there are genuinely no characters. You can update the registry as evidence grows. Each entry uses this shape.
+
+```json
+{
+  "character_id": "character_zhou",
+  "name": "周岚",
+  "stable_aliases": ["阿岚"],
+  "contextual_references": [{"line": 8, "observation": "At the harbor only, this captain title refers to Zhou."}],
+  "identity_evidence": [{"line": 15, "observation": "The signature identifies the person called 阿岚."}],
+  "default_age": "adult",
+  "age_evidence": [{"line": 9, "observation": "The chapter explicitly moves to her childhood."}],
+  "profile": "A harbor captain who favors practical reassurances and terse orders when the boat is at risk.",
+  "casting_suggestion": "Consider an even, direct delivery."
+}
+```
+
+For each unit, use `agentic annotate <unit-key> my-annotations.json`. Each annotation describes the **start** of a segment; its end comes from the next start or the unit end. The first record starts the unit and should have only `line` in its anchor. To start within a source record, use the exact unique prefix `before`. Lengthen a repeated prefix, or add an exact `after` suffix from the preceding text. With both fields, their concatenation must occur once and the boundary falls between them. An `after` suffix alone places the boundary at its end. When the boundary is at the start of the next record, use that record number. No text field is accepted.
+
+```json
+[
+  {"start": {"line": 9}, "kind": "narrator", "tags": ["reflective", "measured"]},
+  {"start": {"line": 9, "before": "“让我试试。"}, "kind": "character", "character_id": "character_zhou", "age_stage": "child", "tags": ["eager", "tentative"]},
+  {"start": {"line": 10}, "kind": "formatting"},
+  {"start": {"line": 11}, "kind": "unresolved", "note": "Two sailors are present and the source gives no speaker cue.", "tags": ["hushed", "urgent"]}
+]
+```
+
+`character` uses its default age when the annotation omits age. Valid ages are `infant`, `child`, `adolescent`, `adult`, `elderly`, and `unknown`. Give a note for unknown age. `narrator`, `unresolved`, and `formatting` carry no Character ID or age. `formatting` carries no tags and may cover visible separators or decorative punctuation or symbols. Keep blank lines with neighboring content. The CLI folds standalone whitespace into adjacent segments within the unit. Include every blank-only range in a unit with neighboring content. Keep headings containing words in narrated spans. Separate internal scene gaps where useful and keep spoken stretches manageable for the downstream TTS.
+
+Use `agentic inspect <unit-key>` to read the exact constructed segments as a JSON array. Adjust the saved annotation input under `agentic_work/annotations/` by extracting its `annotations` array into a new input file, then resubmit it through `annotate`. Changing a boundary can change the segment IDs of the adjacent lines. Registry changes can change effective ages. Review freshness follows the constructed content and its unit context.
+
+## Review, repair, publish
+
+`agentic review-unit <unit-key> unit-review.json` takes a review with four check notes plus any issues. Write concrete evidence in each check note. Record resolved problems as `repaired` with both the original problem and the corrected attribution or annotation in `details`. Record genuine uncertainties as `uncertain` with why the evidence remains inconclusive. Keep the affected source record number.
+
+```json
+{
+  "checks": {
+    "attribution": "The line belongs to Zhou based on the on-page response and action beat.",
+    "segmentation": "The quote and action beat are separated. The separator is formatting.",
+    "age": "This dialogue is in the explicitly dated childhood scene.",
+    "performance": "The request is eager with a moment of hesitation before it."
+  },
+  "issues": [
+    {"line": 11, "finding": "Ambiguous whispered line", "resolution": "uncertain", "details": "Two sailors are present without dialogue beats or turn cues."}
+  ]
+}
+```
+
+`agentic review-global global-review.json` takes the same shape, with `identities`, `timeline`, `profiles`, and `production` check notes. Review all units after repairs that affect their output, and repeat the global pass after changes. `status` shows missing or stale coverage. When it reports ready, run `agentic publish` then `agentic validate`. Preserve the working folder for later revisions. The two files required for opening a published script on another machine are `source.txt` and `agentic_script.json`, inside a folder named for the project ID.
+
+For EPUB input, the CLI extracts XHTML in spine order and skips semantically marked notes and note links. Work from the resulting `source.txt`, which is the immutable text used in all later checkpoints.

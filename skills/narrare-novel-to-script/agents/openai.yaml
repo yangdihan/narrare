@@ -1,4 +1,4 @@
 interface:
   display_name: "Narrare Novel to Script"
-  short_description: "Build validated Narrare script IR from a novel"
-  default_prompt: "Use $narrare-novel-to-script to turn a novel TXT into validated Narrare context, character, and complete-script artifacts."
+  short_description: "Build a portable, age-aware Narrare Script"
+  default_prompt: "Use $narrare-novel-to-script to turn a novel TXT into a reviewed, validated project ready for voice casting."
