@@ -105,7 +105,7 @@ def test_web_template_keeps_actions_panel_owned() -> None:
     assert 'id="generate-all-button"' in template
     assert 'id="play-all-button"' in template
     assert 'id="global-audio-player"' in template
-    assert "app.js?v=sampling-voice-prompts-1" in template
+    assert "app.js?v=agentic-review-3" in template
     assert "chunk it" in script
     assert "overview chunks" in script
     assert "feed to LLM" in script

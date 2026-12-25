@@ -20,9 +20,11 @@ from core.models.audiobook import (
     NormalizedClipResult,
     ScriptPauseOverride,
 )
-from core.models.ir import ScriptArtifact
 from core.models.voice import VoiceAssignmentArtifact
-from core.pipeline.script_artifact_selection import select_script_artifact_path
+from core.pipeline.script_artifact_selection import (
+    read_production_script,
+    select_script_artifact_path,
+)
 from core.pipeline.script_assembly import COMPLETE_SCRIPT_CHUNK_ID
 from core.pipeline.voice_assignment import (
     list_audio_takes,
@@ -66,7 +68,7 @@ def build_assembly_manifest(
     workspace = Workspace(project_id, root=workspace_root)
     workspace.ensure()
     script_path = select_script_artifact_path(workspace, COMPLETE_SCRIPT_CHUNK_ID)
-    script = ScriptArtifact.model_validate_json(script_path.read_text(encoding="utf-8"))
+    script = read_production_script(script_path, project_id)
     if not workspace.voice_assignments_path.exists():
         raise RuntimeError("voice assignments artifact not found")
     assignments = VoiceAssignmentArtifact.model_validate_json(
@@ -84,6 +86,8 @@ def build_assembly_manifest(
     clips = []
     errors = []
     for segment in script.segments:
+        if not segment.is_spoken:
+            continue
         takes = takes_by_segment.get(segment.segment_id, [])
         take_number = selected_numbers.get(segment.segment_id)
         if take_number is None and any(take.take_number == 1 for take in takes):

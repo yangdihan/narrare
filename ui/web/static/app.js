@@ -115,7 +115,7 @@ async function loadSources() {
     select.value = data.sources[0].path;
     await loadSource(select.value);
   } else {
-    setStatus("global-status", "No .txt files found in data/raw", true);
+    setStatus("global-status", "Enter a project ID to open an existing project.");
     await refreshPanels();
     await resumeActiveTtsJob();
   }
@@ -539,7 +539,7 @@ function renderSampling(payload, panel) {
 
 function renderOriginalText(payload, panel) {
   const fragment = document.createDocumentFragment();
-  fragment.appendChild(originalActions(panel));
+  if (!payload.agentic) fragment.appendChild(originalActions(panel));
   fragment.appendChild(metaBar(`${payload.source.name} · ${payload.source.character_count} characters`));
   const pre = document.createElement("pre");
   pre.className = "text-block";
@@ -637,6 +637,20 @@ function renderSceneSummary(payload) {
       `${item.text} · candidates: ${(item.candidates || []).join(", ")}`
     ));
     fragment.appendChild(card);
+  }
+  if (payload.unresolved_segments.length) {
+    const list = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = `Resolve speakers (${payload.unresolved_segments.length})`;
+    list.append(summary);
+    for (const segment of payload.unresolved_segments) {
+      const row = sectionBlock(segment.segment_id, segment.text);
+      row.append(agenticReviewButton("Resolve", () =>
+        openAgenticReview(payload, segment, payload.characters, "assign")
+      ));
+      list.append(row);
+    }
+    fragment.append(list);
   }
   return fragment;
 }
@@ -833,7 +847,187 @@ function clearCharacterEdits() {
   };
 }
 
+function openAgenticReview(payload, segment, characters, operation, following) {
+  const dialog = document.createElement("dialog");
+  const form = document.createElement("form");
+  const title = document.createElement("h3");
+  title.textContent = {assign: "Assign speaker", split: "Split script", merge: "Merge scripts"}[operation];
+  const preview = document.createElement("textarea");
+  preview.value = segment.text;
+  preview.readOnly = true;
+  preview.rows = 5;
+  preview.setAttribute("aria-label", operation === "split" ? "Place the cursor at the split point" : "Script text");
+  const speaker = document.createElement("select");
+  speaker.append(new Option("Narrator", "narrator"), new Option("Unresolved speaker", "unresolved"));
+  for (const character of characters) {
+    speaker.append(new Option(`${character.name} · ${character.character_id}`, character.character_id));
+  }
+  speaker.append(new Option("Add a character", "new"));
+  speaker.value = segment.character_id || (segment.speaker_kind === "narrator" ? "narrator" : "unresolved");
+  const name = document.createElement("input");
+  const age = document.createElement("select");
+  for (const value of ["unknown", "infant", "child", "adolescent", "adult", "elderly"]) {
+    age.append(new Option(value, value));
+  }
+  age.value = segment.age_stage || "unknown";
+  const tone = document.createElement("textarea");
+  tone.maxLength = 1000;
+  tone.value = segment.tone_description || "";
+  const field = (label, control) => {
+    const wrapper = document.createElement("label");
+    wrapper.append(label, control);
+    return wrapper;
+  };
+  const nameField = field("Character name ", name);
+  const ageField = field("Age stage ", age);
+  const updateSpeaker = () => {
+    nameField.hidden = speaker.value !== "new";
+    name.required = speaker.value === "new";
+    ageField.hidden = ["narrator", "unresolved"].includes(speaker.value);
+  };
+  speaker.addEventListener("change", () => {
+    age.value = characters.find((item) => item.character_id === speaker.value)?.default_age || "unknown";
+    updateSpeaker();
+  });
+  updateSpeaker();
+  const save = document.createElement("button");
+  save.textContent = "Save";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.textContent = "Cancel";
+  cancel.addEventListener("click", () => dialog.close());
+  const status = document.createElement("p");
+  status.setAttribute("role", "status");
+  form.append(title, field(operation === "split" ? "Place the cursor where the script should split " : "Script ", preview));
+  if (following) form.append(sectionBlock("Merge with next script", following.text));
+  form.append(field("Speaker ", speaker), nameField, ageField, field("Tone description ", tone), save, cancel, status);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const splitAt = Array.from(preview.value.slice(0, preview.selectionStart)).length;
+    save.disabled = true;
+    try {
+      await api(`/api/projects/${encodeURIComponent(payload.project_id)}/agentic-review`, {
+        method: "POST",
+        body: JSON.stringify({
+          revision: payload.review_revision, operation, segment_id: segment.segment_id,
+          speaker: speaker.value, age_stage: age.value,
+          new_character: name.value.trim() || null, tone_description: tone.value.trim() || null,
+          split_at: operation === "split" && splitAt ? splitAt : null,
+        }),
+      });
+      dialog.close();
+      await refreshPanels();
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      save.disabled = false;
+    }
+  });
+  dialog.addEventListener("close", () => dialog.remove());
+  dialog.append(form);
+  document.body.append(dialog);
+  dialog.showModal();
+  if (operation === "split") {
+    preview.focus();
+    preview.setSelectionRange(0, 0);
+  }
+}
+
+function agenticReviewButton(label, action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.addEventListener("click", action);
+  return button;
+}
+
+function renderAgenticCasting(payload) {
+  const fragment = document.createDocumentFragment();
+  const form = document.createElement("form");
+  const changes = new Map();
+  const characters = new Map(payload.characters.map((item) => [item.character_id, item]));
+  for (const assignment of payload.assignments) {
+    const card = cardNode("voice-card");
+    const heading = document.createElement("h3");
+    const character = characters.get(assignment.character_id);
+    heading.textContent = assignment.age_stage
+      ? `${assignment.display_name} · ${assignment.age_stage} · ${assignment.character_id}`
+      : assignment.display_name;
+    card.append(heading);
+    if (character) {
+      card.append(sectionBlock("Profile", character.profile));
+      if (character.casting_suggestion) {
+        card.append(sectionBlock("Casting suggestion", character.casting_suggestion));
+      }
+    }
+    const quote = document.createElement("pre");
+    quote.className = "representative-line";
+    quote.textContent = assignment.representative_text;
+    const label = document.createElement("label");
+    label.textContent = "Voice ";
+    const previous = assignment.voice_profile_id || "";
+    const select = voiceProfileSelect(payload.voice_profiles, previous);
+    if (previous && !payload.voice_profiles.some((profile) => profile.profile_id === previous)) {
+      select.appendChild(new Option(`Unavailable: ${previous}`, previous, true, true));
+    }
+    select.setAttribute("aria-label", `Voice for ${heading.textContent}`);
+    select.addEventListener("change", () => changes.set(assignment.speaker, select.value));
+    label.append(select);
+    card.append(quote, label);
+    form.append(card);
+  }
+  const footer = document.createElement("div");
+  footer.className = "voice-assignment-footer";
+  const save = document.createElement("button");
+  save.type = "submit";
+  save.className = "primary";
+  save.textContent = "Save voice assignments";
+  const status = document.createElement("span");
+  status.className = "status";
+  status.setAttribute("role", "status");
+  if (!payload.voice_profiles.length) status.textContent = "Import voice assets to start casting.";
+  if (payload.missing_voice_profile_ids.length) {
+    status.textContent = `Missing voices: ${payload.missing_voice_profile_ids.join(", ")}`;
+  }
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!changes.size) return;
+    const assignments = Object.fromEntries(changes);
+    save.disabled = true;
+    status.classList.remove("error");
+    try {
+      await api(`/api/projects/${encodeURIComponent(payload.project_id)}/voice-assignments`, {
+        method: "POST",
+        body: JSON.stringify({ assignments }),
+      });
+      for (const [key, value] of Object.entries(assignments)) {
+        if (changes.get(key) === value) changes.delete(key);
+      }
+      status.textContent = "Saved";
+      for (const panel of ["left", "right"]) {
+        if (state.panelViews[panel] === "scripts") await renderPanel(panel);
+      }
+    } catch (error) {
+      status.textContent = error.message;
+      status.classList.add("error");
+    } finally {
+      save.disabled = false;
+    }
+  });
+  footer.append(save, status);
+  form.append(footer);
+  fragment.append(form);
+  const uncast = payload.characters.filter((character) => (
+    !payload.assignments.some((assignment) => assignment.character_id === character.character_id)
+  ));
+  for (const character of uncast) {
+    fragment.append(sectionBlock(`${character.name} · ${character.character_id}`, character.profile));
+  }
+  return fragment;
+}
+
 function renderCharacters(payload, panel) {
+  if (payload.agentic) return renderAgenticCasting(payload);
   const fragment = document.createDocumentFragment();
   const characters = curatedCharacters(payload.characters || []);
   const assignments = new Map(
@@ -1823,6 +2017,53 @@ function renderScripts(payload, panel) {
   const status = report?.exact_reconstruction_success ? "validation passed" : "validation pending/failed";
   fragment.appendChild(scriptEditToolbar(payload, panel));
   fragment.appendChild(metaBar(`${payload.script_source} · ${payload.segments.length} segments · ${status}`));
+  if (payload.agentic) {
+    if (payload.review_uncertainties.length) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = `${payload.review_uncertainties.length} review uncertainties`;
+      details.append(summary);
+      for (const issue of payload.review_uncertainties) {
+        details.append(sectionBlock(`Source line ${issue.line} · ${issue.finding}`, issue.details));
+      }
+      fragment.append(details);
+    }
+    const nextSpoken = new Map();
+    let following;
+    for (const segment of [...payload.segments].reverse()) {
+      if (!segment.text.trim()) continue;
+      nextSpoken.set(segment.segment_id, following);
+      following = segment.speaker_kind === "formatting" ? undefined : segment;
+    }
+    for (const segment of segments) {
+      const block = cardNode("segment passed");
+      const label = document.createElement("strong");
+      label.textContent = [
+        segment.display_name, segment.age_stage, segment.character_id,
+        ...segment.performance_tags,
+      ].filter(Boolean).join(" · ");
+      const text = document.createElement("pre");
+      text.className = "text-block";
+      text.textContent = segment.text;
+      block.append(label, text);
+      for (const note of segment.review_notes) block.append(sectionBlock("Review note", note));
+      if (segment.speaker_kind !== "formatting") {
+        const characters = payload.artifact.characters;
+        if (segment.tone_description) block.append(sectionBlock("Tone", segment.tone_description));
+        const next = nextSpoken.get(segment.segment_id);
+        block.append(
+          agenticReviewButton("Edit speaker and tone", () => openAgenticReview(payload, segment, characters, "assign")),
+          agenticReviewButton("Split", () => openAgenticReview(payload, segment, characters, "split"))
+        );
+        if (next) block.append(agenticReviewButton("Merge with next", () =>
+          openAgenticReview(payload, segment, characters, "merge", next)
+        ));
+        block.append(generateTakeButton(payload, segment, panel), scriptAudioTakeControls(payload, segment));
+      }
+      fragment.append(block);
+    }
+    return fragment;
+  }
   appendStagedScriptInserts(
     fragment,
     payload,
@@ -1854,30 +2095,7 @@ function renderScripts(payload, panel) {
     });
     const actions = document.createElement("div");
     actions.className = "script-card-actions";
-    const generateTake = document.createElement("button");
-    generateTake.type = "button";
-    generateTake.className = "primary";
-    generateTake.textContent = "generate take";
-    generateTake.disabled = hasScriptSpeakerEdits();
-    if (hasScriptSpeakerEdits()) {
-      generateTake.title = "Save or discard pending script edits before generating audio";
-    }
-    generateTake.addEventListener("click", async () => {
-      generateTake.disabled = true;
-      try {
-        const job = await api(
-          `/api/projects/${encodeURIComponent(payload.project_id)}/audio/segment-jobs`,
-          {
-            method: "POST",
-            body: JSON.stringify({ segment_id: segment.segment_id }),
-          }
-        );
-        startPolling(job, panel);
-      } catch (error) {
-        generateTake.disabled = false;
-        setStatus("global-status", error.message, true);
-      }
-    });
+    const generateTake = generateTakeButton(payload, segment, panel);
     const text = document.createElement("textarea");
     text.className = "script-text-editor";
     text.value = currentText;
@@ -1910,6 +2128,34 @@ function renderScripts(payload, panel) {
     appendStagedScriptInserts(fragment, payload, segment.segment_id, chunkId);
   }
   return fragment;
+}
+
+function generateTakeButton(payload, segment, panel) {
+  const generateTake = document.createElement("button");
+  generateTake.type = "button";
+  generateTake.className = "primary";
+  generateTake.textContent = "generate take";
+  generateTake.disabled = hasScriptSpeakerEdits();
+  if (hasScriptSpeakerEdits()) {
+    generateTake.title = "Save or discard pending script edits before generating audio";
+  }
+  generateTake.addEventListener("click", async () => {
+    generateTake.disabled = true;
+    try {
+      const job = await api(
+        `/api/projects/${encodeURIComponent(payload.project_id)}/audio/segment-jobs`,
+        {
+          method: "POST",
+          body: JSON.stringify({ segment_id: segment.segment_id }),
+        }
+      );
+      startPolling(job, panel);
+    } catch (error) {
+      generateTake.disabled = false;
+      setStatus("global-status", error.message, true);
+    }
+  });
+  return generateTake;
 }
 
 function scriptAudioTakeControls(payload, segment) {
@@ -2019,8 +2265,12 @@ function scriptEditToolbar(payload, panel) {
   const filter = document.createElement("select");
   filter.className = "script-speaker-filter";
   filter.appendChild(new Option("All speakers", ""));
+  const labels = new Map(payload.agentic ? payload.segments.map((segment) => [
+    segment.speaker,
+    [segment.display_name, segment.age_stage, segment.character_id].filter(Boolean).join(" · "),
+  ]) : []);
   for (const speaker of scriptFilterSpeakers(payload, panel)) {
-    filter.appendChild(new Option(speaker, speaker));
+    filter.appendChild(new Option(labels.get(speaker) || speaker, speaker));
   }
   filter.value = state.scriptSpeakerFilters[panel] || "";
   filter.addEventListener("change", () => {
@@ -2028,6 +2278,10 @@ function scriptEditToolbar(payload, panel) {
     renderPanel(panel);
   });
   filterLabel.appendChild(filter);
+  if (payload.agentic) {
+    toolbar.append(filterLabel);
+    return toolbar;
+  }
   const saveButton = document.createElement("button");
   saveButton.type = "button";
   saveButton.className = "primary script-save-button";

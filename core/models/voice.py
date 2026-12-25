@@ -6,6 +6,9 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+from core.models.agentic import AgeStage
+
+
 class VoiceProfile(BaseModel):
     profile_id: str
     display_name: str
@@ -42,6 +45,9 @@ class QwenBootstrapManifest(BaseModel):
 
 class VoiceAssignment(BaseModel):
     speaker: str
+    character_id: str | None = None
+    age_stage: AgeStage | None = None
+    display_name: str | None = None
     voice_profile_id: str | None = None
     representative_segment_id: str | None = None
     representative_text: str = ""

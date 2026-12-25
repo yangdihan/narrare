@@ -13,11 +13,12 @@ from queue import Queue
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
+from core.ir.agentic import ARTIFACT_FILENAME, SOURCE_FILENAME
 from core.models.audiobook import (
     AssemblyClipSelection,
     BackgroundMusicRange,
@@ -28,6 +29,7 @@ from core.models.audiobook import (
 )
 from core.models.character import CharacterCurationAddition, CharacterCurationUpdate
 from core.models.ir import ScriptSegment
+from core.pipeline.agentic_review import HumanEdit, apply_human_edit
 from core.pipeline.audiobook_assembly import (
     DEFAULT_BACKGROUND_MUSIC_GAIN_DB,
     DEFAULT_TARGET_ACTIVE_RMS_DBFS,
@@ -54,7 +56,12 @@ from core.pipeline.chunk_context_profiler import (
 )
 from core.pipeline.chunking import load_manifested_source_text, run_chunking_workflow
 from core.pipeline.qwen_tts import qwen_delete_readiness_report
-from core.pipeline.script_artifact_selection import preferred_script_artifact_paths
+from core.pipeline.script_artifact_selection import (
+    InvalidAgenticScript,
+    is_agentic_project,
+    preferred_script_artifact_paths,
+    read_production_script,
+)
 from core.pipeline.script_assembly import (
     COMPLETE_SCRIPT_CHUNK_ID,
     run_script_assembly_workflow,
@@ -392,6 +399,12 @@ def create_app(
         name="static",
     )
 
+    @app.exception_handler(InvalidAgenticScript)
+    async def invalid_agentic_script(
+        request: Request, exc: InvalidAgenticScript
+    ) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request) -> HTMLResponse:
         return templates.TemplateResponse(request, "index.html")
@@ -478,13 +491,17 @@ def create_app(
         view_type = _canonical_view_type(view_type)
 
         resolved_source_path = None
-        if source_path:
+        if is_agentic_project(workspace):
+            resolved_source_path = _source_path_from_manifest(workspace)
+        elif source_path:
             resolved_source_path = _resolve_source_path(request, source_path)
         elif workspace.source_manifest_path.exists():
             resolved_source_path = _source_path_from_manifest(workspace)
 
         if view_type == "original_text":
-            return _original_text_view(project_id, resolved_source_path)
+            return _original_text_view(
+                project_id, resolved_source_path, agentic=is_agentic_project(workspace)
+            )
         if view_type == "sampling":
             return _sampling_view(request)
         if view_type == "chunks":
@@ -652,6 +669,8 @@ def create_app(
         items = []
         missing_segment_ids = []
         for segment in payload.get("segments", []):
+            if segment.get("speaker_kind") == "formatting":
+                continue
             selected_take = next(
                 (
                     take
@@ -666,7 +685,7 @@ def create_app(
             items.append(
                 {
                     "segment_id": segment["segment_id"],
-                    "speaker": segment["speaker"],
+                    "speaker": segment.get("display_name") or segment["speaker"],
                     "take_number": selected_take["take_number"],
                     "audio_url": selected_take["audio_url"],
                 }
@@ -693,6 +712,10 @@ def create_app(
         chunk_id: str,
     ) -> dict[str, Any]:
         workspace = _workspace(request, project_id)
+        if chunk_id == COMPLETE_SCRIPT_CHUNK_ID and is_agentic_project(workspace):
+            payload = _continuous_script_payload(workspace)
+            if payload is not None:
+                return {"project_id": project_id, **payload}
         artifact_path = workspace.script_artifact_path(chunk_id)
         if not artifact_path.exists():
             raise HTTPException(status_code=404, detail="script artifact not found")
@@ -707,6 +730,7 @@ def create_app(
         project_id: str,
         payload: CharacterAddRequest,
     ) -> dict[str, Any]:
+        _ensure_legacy_script(_workspace(request, project_id))
         try:
             add_character(
                 project_id,
@@ -723,6 +747,7 @@ def create_app(
         project_id: str,
         payload: CharacterMergeRequest,
     ) -> dict[str, Any]:
+        _ensure_legacy_script(_workspace(request, project_id))
         try:
             merge_character(
                 project_id,
@@ -740,6 +765,7 @@ def create_app(
         project_id: str,
         payload: CharacterRenameRequest,
     ) -> dict[str, Any]:
+        _ensure_legacy_script(_workspace(request, project_id))
         try:
             rename_character(
                 project_id,
@@ -757,6 +783,7 @@ def create_app(
         project_id: str,
         payload: CharacterEditSaveRequest,
     ) -> dict[str, Any]:
+        _ensure_legacy_script(_workspace(request, project_id))
         try:
             apply_character_edits(
                 project_id,
@@ -778,6 +805,7 @@ def create_app(
         project_id: str,
         payload: CharacterCurationSaveRequest,
     ) -> dict[str, Any]:
+        _ensure_legacy_script(_workspace(request, project_id))
         try:
             apply_character_curation(
                 project_id,
@@ -806,6 +834,7 @@ def create_app(
         project_id: str,
         payload: ScriptSpeakerUpdateRequest,
     ) -> dict[str, Any]:
+        _ensure_legacy_script(_workspace(request, project_id))
         try:
             update_script_segment_speaker(
                 project_id,
@@ -824,6 +853,7 @@ def create_app(
         project_id: str,
         payload: ScriptSpeakerEditSaveRequest,
     ) -> dict[str, Any]:
+        _ensure_legacy_script(_workspace(request, project_id))
         try:
             apply_script_speaker_edits(
                 project_id,
@@ -837,12 +867,28 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _scripts_view(_workspace(request, project_id), None)
 
+    @app.post("/api/projects/{project_id}/agentic-review")
+    def save_agentic_review(
+        request: Request, project_id: str, payload: HumanEdit
+    ) -> dict[str, bool]:
+        path = _workspace(request, project_id).project_root / ARTIFACT_FILENAME
+        try:
+            apply_human_edit(path, project_id, payload)
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404, detail="Agentic Script is missing."
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"saved": True}
+
     @app.post("/api/projects/{project_id}/script-edits")
     def save_script_edits_endpoint(
         request: Request,
         project_id: str,
         payload: ScriptEditSaveRequest,
     ) -> dict[str, Any]:
+        _ensure_legacy_script(_workspace(request, project_id))
         try:
             apply_script_content_edits(
                 project_id,
@@ -851,7 +897,12 @@ def create_app(
                     for edit in payload.updates
                 ],
                 [
-                    (insert.after_segment_id, insert.speaker, insert.text, insert.chunk_id)
+                    (
+                        insert.after_segment_id,
+                        insert.speaker,
+                        insert.text,
+                        insert.chunk_id,
+                    )
                     for insert in payload.inserts
                 ],
                 workspace_root=_state_path(request, "workspace_root"),
@@ -865,6 +916,7 @@ def create_app(
         request: Request,
         project_id: str,
     ) -> dict[str, Any]:
+        _ensure_legacy_script(_workspace(request, project_id))
         try:
             repair_script_source_spans(
                 project_id,
@@ -978,10 +1030,12 @@ def create_app(
             raise HTTPException(status_code=404, detail="script artifact not found")
         ranges = _resolve_background_music_ranges(request, payload)
         pause_overrides = _resolve_script_pause_overrides(payload)
-        clips = [
-            _assembly_clip_placeholder(segment)
-            for segment in script_payload.get("segments", [])
+        segments = [
+            segment
+            for segment in script_payload["segments"]
+            if segment.get("speaker_kind") != "formatting"
         ]
+        clips = [_assembly_clip_placeholder(segment) for segment in segments]
         try:
             validate_background_music_ranges(clips, ranges)
             validate_script_pause_overrides(clips, pause_overrides)
@@ -994,7 +1048,7 @@ def create_app(
         ) = _resolve_audio_mix(payload)
         _save_concat_settings(
             workspace,
-            script_payload.get("segments", []),
+            segments,
             payload,
             narration_music_balance,
         )
@@ -1297,8 +1351,12 @@ def _run_stage3_job(
 
         def complete(job: PipelineJob) -> None:
             job.status = "complete"
-            job.total_chunks = result.reviewed_count + result.deterministic_renamed_count
-            job.completed_chunks = result.reviewed_count + result.deterministic_renamed_count
+            job.total_chunks = (
+                result.reviewed_count + result.deterministic_renamed_count
+            )
+            job.completed_chunks = (
+                result.reviewed_count + result.deterministic_renamed_count
+            )
             job.current_chunk_id = None
             job.current_speaker = None
             job.errors = result.errors
@@ -1475,7 +1533,9 @@ def _run_audio_assembly_job(
                 "audiobook": result.output_path,
                 "assembly_manifest": result.assembly_manifest_path,
                 "final_manifest": str(
-                    Workspace(project_id, root=workspace_root).final_audiobook_manifest_path
+                    Workspace(
+                        project_id, root=workspace_root
+                    ).final_audiobook_manifest_path
                 ),
             }
 
@@ -1527,6 +1587,8 @@ def _chunks_response(workspace: Workspace) -> dict[str, Any]:
 def _original_text_view(
     project_id: str,
     source_path: Path | None,
+    *,
+    agentic: bool = False,
 ) -> dict[str, Any]:
     if source_path is None or not source_path.exists():
         return _empty_view(
@@ -1534,10 +1596,15 @@ def _original_text_view(
             "original_text",
             "Select a source file or run chunking to create a source manifest.",
         )
-    text = source_path.read_text(encoding="utf-8")
+    text = (
+        source_path.read_bytes().decode("utf-8")
+        if agentic
+        else source_path.read_text(encoding="utf-8")
+    )
     return {
         "project_id": project_id,
         "view_type": "original_text",
+        "agentic": agentic,
         "available": True,
         "source": {
             "name": source_path.name,
@@ -1598,7 +1665,19 @@ def _scene_summary_view(workspace: Workspace) -> dict[str, Any]:
 
 
 def _characters_view(request: Request, workspace: Workspace) -> dict[str, Any]:
-    if not workspace.character_registry_path.exists():
+    agentic = is_agentic_project(workspace)
+    if agentic:
+        path = workspace.project_root / ARTIFACT_FILENAME
+        if not path.is_file():
+            return _empty_view(
+                workspace.project_id, "characters", "Script review is in progress."
+            )
+        production = read_production_script(path, workspace.project_id)
+        registry = {
+            "project_id": workspace.project_id,
+            "characters": [item.model_dump() for item in production.agentic.characters],
+        }
+    elif not workspace.character_registry_path.exists():
         registry = {"project_id": workspace.project_id, "characters": []}
     else:
         registry = _read_json(workspace.character_registry_path)
@@ -1619,6 +1698,8 @@ def _characters_view(request: Request, workspace: Workspace) -> dict[str, Any]:
         assignments = _assignment_payloads(voice_view.assignments, workspace=workspace)
         missing_voice_profile_ids = voice_view.missing_voice_profile_ids
         script_artifact_path = str(voice_view.script_artifact_path)
+    except InvalidAgenticScript:
+        raise
     except RuntimeError:
         voice_view = None
 
@@ -1641,16 +1722,31 @@ def _characters_view(request: Request, workspace: Workspace) -> dict[str, Any]:
         "project_id": workspace.project_id,
         "view_type": "characters",
         "available": True,
+        "agentic": agentic,
+        "review_revision": production.agentic.global_review.revision
+        if agentic
+        else None,
+        "unresolved_segments": [
+            {
+                "segment_id": item.segment_id,
+                "text": item.text,
+                "tone_description": item.tone_description,
+            }
+            for item in production.segments
+            if item.speaker_kind == "unresolved"
+        ]
+        if agentic
+        else [],
         "registry": registry,
         "characters": characters,
-        "script_speaker_keys": _script_speaker_keys(workspace),
+        "script_speaker_keys": [] if agentic else _script_speaker_keys(workspace),
         "assignments": assignments,
         "voice_profiles": voice_profiles,
         "missing_voice_profile_ids": missing_voice_profile_ids,
         "script_artifact_path": script_artifact_path,
         "tts_generation_enabled": _tts_generation_enabled(request),
         "tts_generation_status": _tts_generation_status(request),
-        "review": _character_review_payload(workspace, registry),
+        "review": None if agentic else _character_review_payload(workspace, registry),
     }
 
 
@@ -1663,12 +1759,16 @@ def _sampling_view(request: Request) -> dict[str, Any]:
             if sample_path.suffix.lower() not in SUPPORTED_SAMPLE_SUFFIXES:
                 continue
             transcript_path = sample_path.with_suffix(sample_path.suffix + ".json")
-            transcript_data = _read_json(transcript_path) if transcript_path.exists() else {}
+            transcript_data = (
+                _read_json(transcript_path) if transcript_path.exists() else {}
+            )
             samples.append(
                 {
                     "name": sample_path.name,
                     "sample_path": str(sample_path),
-                    "prompt_path": str(voice_root / "prompts" / f"{sample_path.stem}.pt"),
+                    "prompt_path": str(
+                        voice_root / "prompts" / f"{sample_path.stem}.pt"
+                    ),
                     "transcript": transcript_data.get("transcript"),
                     "language": transcript_data.get("language"),
                 }
@@ -1692,6 +1792,7 @@ def _scripts_view(
             "scripts",
             "No script artifacts exist for this project.",
         )
+    agentic = is_agentic_project(workspace)
     stage3_missing_inputs = _stage3_missing_inputs(workspace)
     continuous_payload = {
         **continuous_payload,
@@ -1707,15 +1808,33 @@ def _scripts_view(
         "available": True,
         "requested_chunk_id": chunk_id,
         "script_options": _script_options(workspace),
-        "speaker_options": _speaker_options_payload(workspace),
-        "speaker_filter_options": _script_speaker_keys(workspace),
+        "speaker_options": [] if agentic else _speaker_options_payload(workspace),
+        "speaker_filter_options": (
+            list(
+                dict.fromkeys(
+                    item["speaker"] for item in continuous_payload["segments"]
+                )
+            )
+            if agentic
+            else _script_speaker_keys(workspace)
+        ),
         "stage3_enabled": not stage3_missing_inputs,
         "stage3_missing_inputs": stage3_missing_inputs,
         **continuous_payload,
     }
 
 
+def _ensure_legacy_script(workspace: Workspace) -> None:
+    if is_agentic_project(workspace):
+        raise HTTPException(
+            status_code=409,
+            detail="Revise Agentic Script annotations in Codex and publish again.",
+        )
+
+
 def _stage3_missing_inputs(workspace: Workspace) -> list[str]:
+    if is_agentic_project(workspace):
+        return ["an API pipeline project"]
     missing = []
     if not workspace.script_artifact_path(COMPLETE_SCRIPT_CHUNK_ID).exists():
         missing.append("an assembled complete script")
@@ -1790,9 +1909,7 @@ def get_script_payload(workspace: Workspace, chunk_id: str) -> dict[str, Any]:
     artifact = _read_json(artifact_path)
     report = _read_json(report_path) if report_path.exists() else None
     source_text = _source_text_for_script_artifact(workspace, artifact)
-    report = _current_script_validation_report(
-        workspace, artifact, source_text, report
-    )
+    report = _current_script_validation_report(workspace, artifact, source_text, report)
     segments = _script_segments_with_validation(
         source_text,
         artifact.get("segments", []),
@@ -1809,6 +1926,36 @@ def get_script_payload(workspace: Workspace, chunk_id: str) -> dict[str, Any]:
 
 def _continuous_script_payload(workspace: Workspace) -> dict[str, Any] | None:
     for artifact_path in _preferred_complete_script_paths(workspace):
+        if artifact_path.name == ARTIFACT_FILENAME:
+            production = read_production_script(artifact_path, workspace.project_id)
+            artifact = production.agentic
+            report = artifact.validation.model_dump()
+            return {
+                "agentic": True,
+                "chunk_id": COMPLETE_SCRIPT_CHUNK_ID,
+                "selected_chunk_id": COMPLETE_SCRIPT_CHUNK_ID,
+                "script_source": "agentic",
+                "review_revision": artifact.global_review.revision,
+                "artifact": artifact.model_dump(
+                    exclude={"segments", "unit_reviews", "global_review"}
+                ),
+                "validation_report": report,
+                "review_uncertainties": [
+                    issue.model_dump()
+                    for review in [
+                        *(item.review.review for item in artifact.unit_reviews),
+                        artifact.global_review.review,
+                    ]
+                    for issue in review.issues
+                    if issue.resolution == "uncertain"
+                ],
+                "segments": _script_segments_with_validation(
+                    "",
+                    [item.model_dump() for item in production.segments],
+                    report,
+                    validate_source_spans=False,
+                ),
+            }
         if artifact_path.exists():
             chunk_id = _chunk_id_from_script_artifact_path(artifact_path)
             artifact = _read_json(artifact_path)
@@ -2094,8 +2241,7 @@ def _segments_with_audio_takes(
             and (
                 assigned_profiles is None
                 or (
-                    bool(assigned_profile)
-                    and take.voice_profile_id == assigned_profile
+                    bool(assigned_profile) and take.voice_profile_id == assigned_profile
                 )
             )
         ]
@@ -2157,10 +2303,11 @@ def _concat_view(request: Request, workspace: Workspace) -> dict[str, Any]:
         "segments": [
             {
                 "segment_id": segment["segment_id"],
-                "speaker": segment["speaker"],
+                "speaker": segment.get("display_name") or segment["speaker"],
                 "text_preview": segment["text"][:72],
             }
             for segment in scripts.get("segments", [])
+            if segment.get("speaker_kind") != "formatting"
         ],
         "background_music_files": _background_music_files(request),
         "default_inter_script_pause_seconds": 0.5,
@@ -2269,9 +2416,14 @@ def _save_concat_settings(
     script_index = {
         str(segment["segment_id"]): index for index, segment in enumerate(segments)
     }
+    script_path = (
+        workspace.project_root / ARTIFACT_FILENAME
+        if is_agentic_project(workspace)
+        else workspace.script_artifact_path(COMPLETE_SCRIPT_CHUNK_ID)
+    )
     settings = ConcatSettingsArtifact(
         project_id=workspace.project_id,
-        script_artifact_path=str(workspace.script_artifact_path(COMPLETE_SCRIPT_CHUNK_ID)),
+        script_artifact_path=str(script_path),
         updated_at=datetime.now(UTC),
         inter_script_pause_seconds=payload.inter_script_pause_seconds,
         narration_music_balance=narration_music_balance,
@@ -2530,6 +2682,9 @@ def _resolve_source_path(request: Request, source_path: str) -> Path:
 
 
 def _source_path_from_manifest(workspace: Workspace) -> Path | None:
+    if is_agentic_project(workspace):
+        path = workspace.project_root / SOURCE_FILENAME
+        return path if path.is_file() and not path.is_symlink() else None
     if not workspace.source_manifest_path.exists():
         return None
     manifest = _read_json(workspace.source_manifest_path)

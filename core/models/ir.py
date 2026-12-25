@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from core.models.agentic import AgeStage, SpeakerKind
 from core.models.source import SourceSpan
 
 
@@ -37,6 +38,10 @@ class ScriptSegment(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     review_notes: list[str] = Field(default_factory=list)
 
+    @property
+    def is_spoken(self) -> bool:
+        return True
+
     @model_validator(mode="after")
     def ensure_single_script_entry(self) -> "ScriptSegment":
         if len(self.script) != 1:
@@ -50,6 +55,21 @@ class ScriptSegment(BaseModel):
     @property
     def text(self) -> str:
         return next(iter(self.script.values()))
+
+
+class AgenticScriptSegment(ScriptSegment):
+    """Normalized production view of a validated V2 segment."""
+
+    speaker_kind: SpeakerKind
+    character_id: str | None = None
+    age_stage: AgeStage | None = None
+    tone_description: str | None = None
+    performance_tags: list[str] = Field(default_factory=list)
+    display_name: str | None = None
+
+    @property
+    def is_spoken(self) -> bool:
+        return self.speaker_kind != "formatting"
 
 
 class ScriptArtifact(BaseModel):

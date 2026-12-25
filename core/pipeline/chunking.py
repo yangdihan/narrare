@@ -9,6 +9,7 @@ from core.document.txt_loader import load_txt
 from core.models.chunk import ChunkingConfig, ChunksArtifact, TextChunk
 from core.models.source import SourceManifest
 from core.models.validation import ValidationReport
+from core.pipeline.script_artifact_selection import is_agentic_project
 from core.validation.text_integrity import validate_chunk_reconstruction
 from storage.json_store import write_json
 from storage.workspace import Workspace
@@ -38,13 +39,15 @@ def run_chunking_workflow(
     config: ChunkingConfig | None = None,
     workspace_root: str | Path = "data/interim",
 ) -> ChunkingResult:
+    workspace = Workspace(project_id, root=workspace_root)
+    if is_agentic_project(workspace):
+        raise RuntimeError("use a different project ID for the API pipeline")
     document = load_txt(source_path)
     chunking_config = config or load_config().chunking
     manifest = create_source_manifest(project_id, document)
     chunks = chunk_text(document.text, chunking_config)
     validation_report = validate_chunk_reconstruction(project_id, document.text, chunks)
 
-    workspace = Workspace(project_id, root=workspace_root)
     workspace.ensure()
 
     artifact = ChunksArtifact(
