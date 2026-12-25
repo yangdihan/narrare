@@ -1,0 +1,85 @@
+{
+  "plan": [
+    {"start_line": 1, "context": "Elderly frame, harbor table."},
+    {"start_line": 5, "context": "Childhood flashback."},
+    {"start_line": 8, "context": "Separator and adult rescue scene."},
+    {"start_line": 13, "context": "Return to elderly frame. Distinguish the two people called 老周."}
+  ],
+  "characters": [
+    {
+      "character_id": "character_lin",
+      "name": "林遥",
+      "stable_aliases": ["阿遥"],
+      "contextual_references": [
+        {"line": 9, "observation": "林船长 identifies 林遥 on the duty roster."},
+        {"line": 3, "observation": "小船长 is 周启's childhood form of address."}
+      ],
+      "identity_evidence": [{"line": 9, "observation": "The roster pairs Lin's captain title and legal name."}],
+      "age_evidence": [
+        {"line": 6, "observation": "The enacted flashback says she is eight."},
+        {"line": 9, "observation": "Twenty years have elapsed since the childhood flashback."},
+        {"line": 14, "observation": "The narrator describes her white hair in the later frame."}
+      ],
+      "default_age": "adult",
+      "profile": "林遥从想拉钟的孩子长成在事故中先救人的船长。她下命令时短促坚定，晚年谈及雾钟时带着温暖的幽默。",
+      "casting_suggestion": "成年段可用短促清晰的指令感，晚年段保留叙旧的从容。"
+    },
+    {
+      "character_id": "character_zhou_qi",
+      "name": "周启",
+      "contextual_references": [{"line": 3, "observation": "老周 refers to the father here, per the disclosure on line 13."}],
+      "identity_evidence": [{"line": 13, "observation": "Zhou Ning identifies his father Zhou Qi as the keeper."}],
+      "default_age": "adult",
+      "profile": "守钟人周启会逗小孩，却不松开雾里的钟绳。遇到风险时，他用简短的命令让人等待。"
+    },
+    {
+      "character_id": "character_zhou_ning",
+      "name": "周宁",
+      "contextual_references": [{"line": 13, "observation": "People also address Zhou Ning as 老周."}],
+      "identity_evidence": [{"line": 13, "observation": "The roster's Zhou Ning distinguishes himself from Zhou Qi."}],
+      "default_age": "adult",
+      "profile": "周宁在紧急时从林船长手中接过钥匙，后来放低声音厘清父子的关系。语气谨慎而直白。"
+    }
+  ],
+  "annotations": [
+    [
+      {"start": {"line": 1}, "kind": "narrator", "tags": ["measured", "evocative"]},
+      {"start": {"line": 3}, "kind": "character", "character_id": "character_lin", "age_stage": "elderly", "tags": ["amused", "reflective"]},
+      {"start": {"line": 3, "before": "她笑道"}, "kind": "narrator", "tags": ["warm", "light"]},
+      {"start": {"line": 3, "before": "“老周常管"}, "kind": "character", "character_id": "character_lin", "age_stage": "elderly", "tags": ["fond", "wry"]},
+      {"start": {"line": 4}, "kind": "formatting"}
+    ],
+    [
+      {"start": {"line": 5}, "kind": "narrator", "tags": ["reflective", "measured"]},
+      {"start": {"line": 6}, "kind": "character", "character_id": "character_lin", "age_stage": "child", "tags": ["curious", "tentative"]},
+      {"start": {"line": 6, "before": "八岁的"}, "kind": "narrator", "tags": ["warm", "observant"]},
+      {"start": {"line": 7}, "kind": "character", "character_id": "character_zhou_qi", "tags": ["firm", "cautious"]},
+      {"start": {"line": 7, "before": "周启按住"}, "kind": "narrator", "tags": ["restrained", "quiet"]}
+    ],
+    [
+      {"start": {"line": 8}, "kind": "formatting"},
+      {"start": {"line": 9}, "kind": "narrator", "tags": ["steady", "purposeful"]},
+      {"start": {"line": 10}, "kind": "character", "character_id": "character_lin", "tags": ["decisive", "urgent"]},
+      {"start": {"line": 10, "before": "林船长把"}, "kind": "narrator", "tags": ["brisk", "tense"]},
+      {"start": {"line": 11}, "kind": "unresolved", "note": "The call comes from the fog; neither nearby sailor is identified as the speaker.", "tags": ["strained", "urgent"]},
+      {"start": {"line": 11, "before": "雾里有人喊"}, "kind": "narrator", "tags": ["tense", "watchful"]},
+      {"start": {"line": 12}, "kind": "formatting"}
+    ],
+    [
+      {"start": {"line": 13}, "kind": "narrator", "tags": ["quiet", "attentive"]},
+      {"start": {"line": 13, "before": "“他们也叫"}, "kind": "character", "character_id": "character_zhou_ning", "tags": ["hushed", "direct"]},
+      {"start": {"line": 14}, "kind": "narrator", "tags": ["gentle", "measured"]},
+      {"start": {"line": 14, "before": "“我说的是"}, "kind": "character", "character_id": "character_lin", "age_stage": "elderly", "tags": ["assured", "wistful"]}
+    ]
+  ],
+  "attributions": [
+    ["我八岁时", "character_lin", "elderly"],
+    ["老周常管", "character_lin", "elderly"],
+    ["我能拉", "character_lin", "child"],
+    ["等雾散", "character_zhou_qi", "adult"],
+    ["先救人", "character_lin", "adult"],
+    ["下面还有人", null, null],
+    ["他们也叫", "character_zhou_ning", "adult"],
+    ["我说的是", "character_lin", "elderly"]
+  ]
+}
