@@ -941,6 +941,10 @@ function agenticReviewButton(label, action) {
   return button;
 }
 
+function narrativeRoleLabel(character) {
+  return {main: "主角", supporting: "配角", minor: "路人"}[character.narrative_role] || "未分类";
+}
+
 function renderAgenticCasting(payload) {
   const fragment = document.createDocumentFragment();
   const form = document.createElement("form");
@@ -955,6 +959,7 @@ function renderAgenticCasting(payload) {
       : assignment.display_name;
     card.append(heading);
     if (character) {
+      card.append(sectionBlock("角色定位", narrativeRoleLabel(character)));
       card.append(sectionBlock("Profile", character.profile));
       if (character.casting_suggestion) {
         card.append(sectionBlock("Casting suggestion", character.casting_suggestion));
@@ -971,9 +976,20 @@ function renderAgenticCasting(payload) {
       select.appendChild(new Option(`Unavailable: ${previous}`, previous, true, true));
     }
     select.setAttribute("aria-label", `Voice for ${heading.textContent}`);
-    select.addEventListener("change", () => changes.set(assignment.speaker, select.value));
+    const original = document.createElement("audio");
+    original.controls = true;
+    original.preload = "none";
+    original.className = "voice-audio";
+    updateOriginalVoiceAudio(original, payload.voice_profiles, select.value);
+    select.addEventListener("change", () => {
+      changes.set(assignment.speaker, select.value);
+      updateOriginalVoiceAudio(original, payload.voice_profiles, select.value);
+    });
     label.append(select);
-    card.append(quote, label);
+    const controls = document.createElement("div");
+    controls.className = "voice-controls";
+    controls.append(label, audioBlock("Original sample", original));
+    card.append(quote, controls);
     form.append(card);
   }
   const footer = document.createElement("div");
@@ -1021,7 +1037,7 @@ function renderAgenticCasting(payload) {
     !payload.assignments.some((assignment) => assignment.character_id === character.character_id)
   ));
   for (const character of uncast) {
-    fragment.append(sectionBlock(`${character.name} · ${character.character_id}`, character.profile));
+    fragment.append(sectionBlock(`${character.name} · ${narrativeRoleLabel(character)} · ${character.character_id}`, character.profile));
   }
   return fragment;
 }
@@ -2713,6 +2729,7 @@ function updateOriginalVoiceAudio(audio, profiles, profileId) {
     audio.load();
   } else {
     audio.removeAttribute("src");
+    audio.load();
   }
 }
 

@@ -67,6 +67,7 @@ def test_portable_script_to_age_specific_audio(
         )
         characters = client.get(f"{api}/views/characters").json()
         assert characters["characters"][0]["profile"].startswith("林遥")
+        assert characters["characters"][0]["narrative_role"] == "main"
         chosen = {
             "narrator": "shared",
             "character_lin@child": "child",
