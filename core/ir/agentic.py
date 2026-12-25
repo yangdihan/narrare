@@ -224,7 +224,12 @@ def global_revision(
 ) -> str:
     return revision(
         source.model_dump_json(),
-        *(item.model_dump_json() for item in characters),
+        *(
+            item.model_dump_json(
+                exclude={"narrative_role"} if item.narrative_role is None else None
+            )
+            for item in characters
+        ),
         *(item.model_dump_json() for item in units),
     )
 

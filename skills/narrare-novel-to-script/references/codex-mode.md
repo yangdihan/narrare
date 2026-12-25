@@ -37,6 +37,7 @@ Save a character array with `agentic registry characters-input.json`. Use `[]` w
   "identity_evidence": [{"line": 15, "observation": "The signature identifies the person called 阿岚."}],
   "default_age": "adult",
   "age_evidence": [{"line": 9, "observation": "The chapter explicitly moves to her childhood."}],
+  "narrative_role": "main",
   "profile": "A harbor captain who favors practical reassurances and terse orders when the boat is at risk.",
   "casting_suggestion": "Consider an even, direct delivery."
 }
@@ -58,6 +59,8 @@ For each unit, use `agentic annotate <unit-key> my-annotations.json`. Each annot
 Use `agentic inspect <unit-key>` to read the exact constructed segments as a JSON array. Adjust the saved annotation input under `agentic_work/annotations/` by extracting its `annotations` array into a new input file, then resubmit it through `annotate`. Changing a boundary can change the segment IDs of the adjacent lines. Registry changes can change effective ages. Review freshness follows the constructed content and its unit context.
 
 ## Review, repair, publish
+
+Before the final global review, run the [speaker-resolution pass](semantic-review.md#speaker-resolution-pass). Collect unresolved segments from `agentic inspect <unit-key>` across the entire plan. Update the registry with any scene-scoped production roles, then resubmit the smallest affected units through `annotate`. Preserve anchor positions and delivery tags when the correction is solely an attribution change. Save the rationale and alternatives alongside the review even when the segment is now cast. After refreshing the affected unit reviews, recount unresolved segments from the constructed output. Aim for zero and leave at most ten for human judgment.
 
 `agentic review-unit <unit-key> unit-review.json` takes a review with four check notes plus any issues. Write concrete evidence in each check note. Record resolved problems as `repaired` with both the original problem and the corrected attribution or annotation in `details`. Record genuine uncertainties as `uncertain` with why the evidence remains inconclusive. Keep the affected source record number.
 

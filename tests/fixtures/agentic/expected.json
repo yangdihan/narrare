@@ -9,6 +9,7 @@
     {
       "character_id": "character_lin",
       "name": "林遥",
+      "narrative_role": "main",
       "stable_aliases": ["阿遥"],
       "contextual_references": [
         {"line": 9, "observation": "林船长 identifies 林遥 on the duty roster."},

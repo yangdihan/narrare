@@ -33,6 +33,7 @@ class Evidence(AgenticModel):
 class Character(AgenticModel):
     character_id: CharacterID
     name: Note
+    narrative_role: Literal["main", "supporting", "minor"] | None = None
     stable_aliases: list[Note] = Field(default_factory=list)
     contextual_references: list[Evidence] = Field(default_factory=list)
     identity_evidence: list[Evidence] = Field(min_length=1)
