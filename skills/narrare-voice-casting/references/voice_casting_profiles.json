@@ -1,0 +1,403 @@
+{
+  "purpose": "Narrare Casting Skill 人工听感特征库；用于小说人物与现有声音的初步匹配，最终由人工审核。",
+  "integration_instructions": [
+    "先核对实际声音文件名及扩展名；voice_name 为口述名称，不保证与磁盘大小写、空格完全一致。不得擅自重命名文件。",
+    "保留现有 Casting Skill 的接口及数据结构，将本文件字段适配进去。",
+    "性别与听感年龄优先匹配，再比较人物性格、气质、声线及表达方式；同一人物不同年龄阶段可分别选角。",
+    "casting_preference 为选角偏好而非绝对禁令。null 或空数组表示未知，不代表不存在该特征。",
+    "文件名中的刻板印象不作为额外证据；标签是人工听感，不代表配音者真实人格。",
+    "输出 draft mapping 供人工审核，不自动覆盖已确认的选角。",
+    "本批共23个声音；最初预计25个，剩余声音不虚构。",
+    "F端庄大小姐和F语文老师上公开课了的F前缀为根据口述性别补全，需核对实际文件名。"
+  ],
+  "voice_count": 23,
+  "voices": [
+    {
+      "voice_name": "M鼻音年轻人",
+      "gender": "男",
+      "perceived_age": "25–30",
+      "vocal_quality": [
+        "鼻音偏重"
+      ],
+      "personality_impression": [
+        "单纯",
+        "憨直",
+        "思虑较少"
+      ],
+      "delivery": [
+        "自信",
+        "不假思索"
+      ],
+      "casting_preference": "优先特殊配角；避免主角及大量台词，鼻音易造成听觉疲劳"
+    },
+    {
+      "voice_name": "M老北京",
+      "gender": "男",
+      "perceived_age": null,
+      "vocal_quality": [
+        "中低音",
+        "有磁性",
+        "明显北京口音"
+      ],
+      "personality_impression": [
+        "健谈",
+        "有主见",
+        "可略显油滑"
+      ],
+      "delivery": [
+        "能说会道",
+        "输出欲强",
+        "主播感"
+      ],
+      "casting_preference": "不优先主角"
+    },
+    {
+      "voice_name": "M犯罪纪录片旁白",
+      "gender": "男",
+      "perceived_age": "成熟成年",
+      "vocal_quality": [
+        "低沉",
+        "有磁性"
+      ],
+      "personality_impression": [
+        "沉稳",
+        "从容"
+      ],
+      "delivery": [
+        "舒缓",
+        "清晰",
+        "娓娓道来",
+        "叙事感强"
+      ],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "M拖沓低沉",
+      "gender": "男",
+      "perceived_age": null,
+      "vocal_quality": [
+        "低沉",
+        "尾音气声",
+        "略带喘息"
+      ],
+      "personality_impression": [
+        "审慎",
+        "疑虑感"
+      ],
+      "delivery": [
+        "尾音拖长",
+        "边说边思考",
+        "迟疑"
+      ],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "M装机器声",
+      "gender": "男",
+      "perceived_age": "35–40",
+      "vocal_quality": [
+        "中音",
+        "略带倦意"
+      ],
+      "personality_impression": [
+        "冷静",
+        "忙碌感",
+        "轻微疲惫"
+      ],
+      "delivery": [
+        "平实陈述",
+        "不拖沓"
+      ],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "F男人",
+      "gender": "女",
+      "perceived_age": "中年",
+      "vocal_quality": [
+        "尾音略带气声"
+      ],
+      "personality_impression": [
+        "关切",
+        "略带忧虑"
+      ],
+      "delivery": [],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "F冷静",
+      "gender": "女",
+      "perceived_age": "30–35（偏30）",
+      "vocal_quality": [],
+      "personality_impression": [
+        "冷静",
+        "情感极淡"
+      ],
+      "delivery": [
+        "节奏略快",
+        "平直",
+        "自然"
+      ],
+      "casting_preference": "适合旁白及低情绪表达角色"
+    },
+    {
+      "voice_name": "F一般夹",
+      "gender": "女",
+      "perceived_age": "25左右",
+      "vocal_quality": [
+        "轻微夹子音",
+        "略带气声及喘息"
+      ],
+      "personality_impression": [
+        "认真",
+        "略显娇柔但不做作"
+      ],
+      "delivery": [
+        "节奏偏快",
+        "自然"
+      ],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "M新闻播报",
+      "gender": "男",
+      "perceived_age": null,
+      "vocal_quality": [
+        "明亮",
+        "字正腔圆"
+      ],
+      "personality_impression": [
+        "正式",
+        "庄重"
+      ],
+      "delivery": [
+        "宣告式",
+        "播报感强",
+        "对话感弱"
+      ],
+      "casting_preference": "适合正式宣告；不优先日常对话较多的角色"
+    },
+    {
+      "voice_name": "F大方国母型",
+      "gender": "女",
+      "perceived_age": "成熟、中年",
+      "vocal_quality": [],
+      "personality_impression": [
+        "端庄",
+        "大气",
+        "威严",
+        "正气凛然"
+      ],
+      "delivery": [
+        "正式",
+        "播报感强",
+        "宣告式"
+      ],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "M退休老窝囊",
+      "gender": "男",
+      "perceived_age": "60左右",
+      "vocal_quality": [],
+      "personality_impression": [
+        "平和",
+        "情绪平淡"
+      ],
+      "delivery": [
+        "略带嘟囔"
+      ],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "M阴湿爱装男",
+      "gender": "男",
+      "perceived_age": "50左右",
+      "vocal_quality": [
+        "偏低沉"
+      ],
+      "personality_impression": [
+        "阴沉",
+        "城府感",
+        "略带阴谋感"
+      ],
+      "delivery": [],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "M工作五年的大学生村官",
+      "gender": "男",
+      "perceived_age": "35–40",
+      "vocal_quality": [
+        "音高变化自然"
+      ],
+      "personality_impression": [
+        "乐观",
+        "成熟",
+        "不显憨傻"
+      ],
+      "delivery": [
+        "抑扬顿挫",
+        "叙事感强"
+      ],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "M文工团长",
+      "gender": "男",
+      "perceived_age": "35–40",
+      "vocal_quality": [
+        "中音",
+        "音高适中",
+        "标准"
+      ],
+      "personality_impression": [
+        "正派",
+        "正义感强但不过分庄严"
+      ],
+      "delivery": [],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "M爱教训爹味男",
+      "gender": "男",
+      "perceived_age": null,
+      "vocal_quality": [],
+      "personality_impression": [
+        "刻意正气凛然",
+        "说教感"
+      ],
+      "delivery": [
+        "部分咬字高亢",
+        "情绪强烈"
+      ],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "F端庄大小姐",
+      "gender": "女",
+      "perceived_age": "20左右",
+      "vocal_quality": [],
+      "personality_impression": [
+        "端庄",
+        "认真",
+        "正经",
+        "老成"
+      ],
+      "delivery": [
+        "咬字老派",
+        "一板一眼"
+      ],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "F语文老师上公开课了",
+      "gender": "女",
+      "perceived_age": null,
+      "vocal_quality": [
+        "中规中矩"
+      ],
+      "personality_impression": [
+        "平实",
+        "端正"
+      ],
+      "delivery": [
+        "叙述性强"
+      ],
+      "casting_preference": "适合旁白"
+    },
+    {
+      "voice_name": "Girl",
+      "gender": "女",
+      "perceived_age": "儿童",
+      "vocal_quality": [
+        "稚嫩童声"
+      ],
+      "personality_impression": [
+        "认真",
+        "正经"
+      ],
+      "delivery": [
+        "一板一眼"
+      ],
+      "casting_preference": "优先小女孩角色"
+    },
+    {
+      "voice_name": "M学生会主席",
+      "gender": "男",
+      "perceived_age": "25–30",
+      "vocal_quality": [
+        "略带大舌头感"
+      ],
+      "personality_impression": [
+        "单纯",
+        "不谙世事",
+        "略显笨拙"
+      ],
+      "delivery": [
+        "青涩"
+      ],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "Boy",
+      "gender": "男",
+      "perceived_age": "10–15（未变声）",
+      "vocal_quality": [
+        "少年音",
+        "未变声"
+      ],
+      "personality_impression": [
+        "认真",
+        "正经"
+      ],
+      "delivery": [],
+      "casting_preference": "优先未变声男孩角色"
+    },
+    {
+      "voice_name": "F大修女",
+      "gender": "女",
+      "perceived_age": "40左右",
+      "vocal_quality": [],
+      "personality_impression": [
+        "成熟"
+      ],
+      "delivery": [
+        "情感充沛",
+        "富有表现力"
+      ],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "F干练精英女",
+      "gender": "女",
+      "perceived_age": null,
+      "vocal_quality": [],
+      "personality_impression": [
+        "干练",
+        "专业"
+      ],
+      "delivery": [
+        "播音腔",
+        "介绍感强；比F大方国母型更少宣告感"
+      ],
+      "casting_preference": null
+    },
+    {
+      "voice_name": "F知性小姨",
+      "gender": "女",
+      "perceived_age": "35–40",
+      "vocal_quality": [],
+      "personality_impression": [
+        "聪慧",
+        "知性"
+      ],
+      "delivery": [
+        "抑扬顿挫",
+        "情绪充沛",
+        "略显激动"
+      ],
+      "casting_preference": null
+    }
+  ]
+}

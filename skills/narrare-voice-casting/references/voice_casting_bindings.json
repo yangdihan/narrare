@@ -1,0 +1,117 @@
+{
+  "M鼻音年轻人": {
+    "profile_id": "m鼻音年轻人",
+    "prompt_filename": "m鼻音年轻人.pt",
+    "needs_owner_confirmation": false
+  },
+  "M老北京": {
+    "profile_id": "m老北京",
+    "prompt_filename": "m老北京.pt",
+    "needs_owner_confirmation": false
+  },
+  "M犯罪纪录片旁白": {
+    "profile_id": "m犯罪纪实片旁白",
+    "prompt_filename": "m犯罪纪实片旁白.pt",
+    "needs_owner_confirmation": false
+  },
+  "M拖沓低沉": {
+    "profile_id": "m拖沓低沉",
+    "prompt_filename": "m拖沓低沉.pt",
+    "needs_owner_confirmation": false
+  },
+  "M装机器声": {
+    "profile_id": "m中低气声",
+    "prompt_filename": "m中低气声.pt",
+    "needs_owner_confirmation": false
+  },
+  "F男人": {
+    "profile_id": "f难言之隐",
+    "prompt_filename": "f难言之隐.pt",
+    "needs_owner_confirmation": false
+  },
+  "F冷静": {
+    "profile_id": "f冷静女",
+    "prompt_filename": "f冷静女.pt",
+    "needs_owner_confirmation": false
+  },
+  "F一般夹": {
+    "profile_id": "f一般夹",
+    "prompt_filename": "f一般夹.pt",
+    "needs_owner_confirmation": false
+  },
+  "M新闻播报": {
+    "profile_id": "m新闻播报",
+    "prompt_filename": "m新闻播报.pt",
+    "needs_owner_confirmation": false
+  },
+  "F大方国母型": {
+    "profile_id": "f大方国母型",
+    "prompt_filename": "f大方国母型.pt",
+    "needs_owner_confirmation": false
+  },
+  "M退休老窝囊": {
+    "profile_id": "m退休老窝囊",
+    "prompt_filename": "m退休老窝囊.pt",
+    "needs_owner_confirmation": false
+  },
+  "M阴湿爱装男": {
+    "profile_id": "m阴湿爱装男",
+    "prompt_filename": "m阴湿爱装男.pt",
+    "needs_owner_confirmation": false
+  },
+  "M工作五年的大学生村官": {
+    "profile_id": "m工作五年的大学生村官",
+    "prompt_filename": "m工作五年的大学生村官.pt",
+    "needs_owner_confirmation": false
+  },
+  "M文工团长": {
+    "profile_id": "m文工团团长",
+    "prompt_filename": "m文工团团长.pt",
+    "needs_owner_confirmation": false
+  },
+  "M爱教训爹味男": {
+    "profile_id": "m爱教训爹味男",
+    "prompt_filename": "m爱教训爹味男.pt",
+    "needs_owner_confirmation": false
+  },
+  "F端庄大小姐": {
+    "profile_id": "f端庄大小姐",
+    "prompt_filename": "f端庄大小姐.pt",
+    "needs_owner_confirmation": false
+  },
+  "F语文老师上公开课了": {
+    "profile_id": "f语文老师上公开课了",
+    "prompt_filename": "f语文老师上公开课了.pt",
+    "needs_owner_confirmation": false
+  },
+  "Girl": {
+    "profile_id": "girl",
+    "prompt_filename": "girl.pt",
+    "needs_owner_confirmation": false
+  },
+  "M学生会主席": {
+    "profile_id": "m学生会主席",
+    "prompt_filename": "m学生会主席.pt",
+    "needs_owner_confirmation": false
+  },
+  "Boy": {
+    "profile_id": "boy",
+    "prompt_filename": "boy.pt",
+    "needs_owner_confirmation": false
+  },
+  "F大修女": {
+    "profile_id": "f大修女",
+    "prompt_filename": "f大修女.pt",
+    "needs_owner_confirmation": false
+  },
+  "F干练精英女": {
+    "profile_id": "f干练精英女",
+    "prompt_filename": "f干练精英女.pt",
+    "needs_owner_confirmation": false
+  },
+  "F知性小姨": {
+    "profile_id": "f知性小姨",
+    "prompt_filename": "f知性小姨.pt",
+    "needs_owner_confirmation": false
+  }
+}

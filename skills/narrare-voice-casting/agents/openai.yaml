@@ -1,0 +1,7 @@
+interface:
+  display_name: "Narrare Voice Casting"
+  short_description: "Prepare a Narrare voice casting draft"
+  default_prompt: "Use $narrare-voice-casting to prepare Stage 4 casting for project <project-id>."
+
+policy:
+  allow_implicit_invocation: false
