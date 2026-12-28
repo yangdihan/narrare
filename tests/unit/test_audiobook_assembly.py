@@ -7,7 +7,11 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from core.models.audiobook import BackgroundMusicRange, ScriptPauseOverride
+from core.models.audiobook import (
+    BackgroundMusicRange,
+    ScriptPauseOverride,
+    SegmentAudioSettings,
+)
 from core.models.ir import ScriptArtifact, ScriptSegment
 from core.models.source import SourceSpan
 from core.models.voice import (
@@ -21,6 +25,7 @@ from core.pipeline.audiobook_assembly import (
     build_assembly_manifest,
     run_audiobook_assembly_workflow,
 )
+from core.pipeline.segment_audio_effects import save_segment_audio_effect
 from storage.json_store import write_json
 from storage.workspace import Workspace
 
@@ -59,6 +64,33 @@ def test_assembly_uses_selected_takes_in_order_and_normalizes_active_rms(
     assert abs(first_rms - (-20.0)) < 0.1
     assert abs(second_rms - (-20.0)) < 0.1
     assert abs(first_rms - second_rms) < 0.05
+
+
+def test_assembly_renders_the_effect_frozen_in_manifest(tmp_path: Path) -> None:
+    workspace = _write_assembly_fixture(tmp_path)
+    take_path = workspace.audio_take_path("seg_000001", 1)
+    time = np.arange(24_000) / 24_000
+    original = 0.2 * (np.sin(2 * np.pi * 1_000 * time) + np.sin(2 * np.pi * 5_000 * time))
+    sf.write(take_path, original, 24_000)
+
+    save_segment_audio_effect(
+        workspace, "seg_000001", SegmentAudioSettings(effect="telephone")
+    )
+    manifest = build_assembly_manifest(
+        workspace.project_id, workspace_root=workspace.root
+    )
+    assert [clip.audio_effect for clip in manifest.clips] == ["telephone", None]
+    save_segment_audio_effect(workspace, "seg_000001", SegmentAudioSettings(effect=None))
+
+    result = assembly_pipeline.render_assembly_manifest(
+        workspace.assembly_manifest_path,
+        output_path=workspace.final_audiobook_path,
+        final_manifest_path=workspace.final_audiobook_manifest_path,
+    )
+    assert result.clips[0].audio_effect == "telephone"
+    samples, _ = sf.read(workspace.final_audiobook_path)
+    spectrum = np.abs(np.fft.rfft(samples[:24_000]))
+    assert spectrum[5_000] < spectrum[1_000] / 30
 
 
 def test_assembly_rejects_stale_selected_take(tmp_path: Path) -> None:

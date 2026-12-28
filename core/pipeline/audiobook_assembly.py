@@ -26,6 +26,10 @@ from core.pipeline.script_artifact_selection import (
     select_script_artifact_path,
 )
 from core.pipeline.script_assembly import COMPLETE_SCRIPT_CHUNK_ID
+from core.pipeline.segment_audio_effects import (
+    apply_segment_audio_effect,
+    load_segment_audio_effect,
+)
 from core.pipeline.voice_assignment import (
     list_audio_takes,
     selected_audio_take_numbers,
@@ -120,6 +124,7 @@ def build_assembly_manifest(
                 audio_path=str(
                     workspace.audio_take_path(segment.segment_id, take.take_number)
                 ),
+                audio_effect=load_segment_audio_effect(workspace, segment.segment_id),
                 take_manifest_path=str(
                     workspace.audio_take_manifest_path(
                         segment.segment_id,
@@ -243,6 +248,10 @@ def render_assembly_manifest(
                     clip.segment_id,
                 )
                 samples, input_sample_rate = _read_mono_audio(clip.audio_path)
+                if clip.audio_effect is not None:
+                    samples = apply_segment_audio_effect(
+                        samples, input_sample_rate, clip.audio_effect
+                    )
                 samples = _resample(samples, input_sample_rate, output_sample_rate)
                 normalized, active_dbfs, gain_db, peak_dbfs = _normalize_clip(
                     samples,

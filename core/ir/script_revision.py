@@ -21,6 +21,11 @@ def script_segments_revision(segments: list[ScriptSegment]) -> str:
             },
             "speaker": segment.speaker,
             "text": segment.text,
+            **(
+                {"suggested_audio_effect": segment.suggested_audio_effect}
+                if segment.suggested_audio_effect is not None
+                else {}
+            ),
         }
         for segment in segments
     ]

@@ -47,14 +47,16 @@ For each unit, use `agentic annotate <unit-key> my-annotations.json`. Each annot
 
 ```json
 [
-  {"start": {"line": 9}, "kind": "narrator", "tags": ["reflective", "measured"]},
-  {"start": {"line": 9, "before": "“让我试试。"}, "kind": "character", "character_id": "character_zhou", "age_stage": "child", "tags": ["eager", "tentative"]},
-  {"start": {"line": 10}, "kind": "formatting"},
-  {"start": {"line": 11}, "kind": "unresolved", "note": "Two sailors are present and the source gives no speaker cue.", "tags": ["hushed", "urgent"]}
+  {"start": {"line": 9}, "kind": "narrator", "tags": ["reflective", "measured"], "suggested_audio_effect": null},
+  {"start": {"line": 9, "before": "“让我试试。"}, "kind": "character", "character_id": "character_zhou", "age_stage": "child", "tags": ["eager", "tentative"], "suggested_audio_effect": "memory"},
+  {"start": {"line": 10}, "kind": "formatting", "suggested_audio_effect": null},
+  {"start": {"line": 11}, "kind": "unresolved", "note": "Two sailors are present and the source gives no speaker cue.", "tags": ["hushed", "urgent"], "suggested_audio_effect": null}
 ]
 ```
 
 `character` uses its default age when the annotation omits age. Valid ages are `infant`, `child`, `adolescent`, `adult`, `elderly`, and `unknown`. Give a note for unknown age. `narrator`, `unresolved`, and `formatting` carry no Character ID or age. `formatting` carries no tags and may cover visible separators or decorative punctuation or symbols. Keep blank lines with neighboring content. The CLI folds standalone whitespace into adjacent segments within the unit. Include every blank-only range in a unit with neighboring content. Keep headings containing words in narrated spans. Separate internal scene gaps where useful and keep spoken stretches manageable for the downstream TTS.
+
+Set `suggested_audio_effect` from the scene evidence using the [audio effect guidance](semantic-review.md#audio-effect-suggestions). The example applies `memory` to enacted childhood dialogue while the framing narration stays dry. Check effect boundaries in `inspect`. Use the unit `performance` check and global `production` check to record why suggestions were added, changed, or left empty. When resuming older checkpoints, explicitly review this field in each unit, re-annotate affected units, and refresh their semantic reviews before publishing.
 
 Use `agentic inspect <unit-key>` to read the exact constructed segments as a JSON array. Adjust the saved annotation input under `agentic_work/annotations/` by extracting its `annotations` array into a new input file, then resubmit it through `annotate`. Changing a boundary can change the segment IDs of the adjacent lines. Registry changes can change effective ages. Review freshness follows the constructed content and its unit context.
 

@@ -112,6 +112,7 @@ def read_production_script(path: Path, project_id: str) -> ProductionScript:
                 age_stage=segment.age_stage,
                 tone_description=segment.tone_description,
                 performance_tags=segment.tags,
+                suggested_audio_effect=segment.suggested_audio_effect,
                 display_name=display_name,
                 review_notes=[segment.note] if segment.note else [],
                 confidence=0 if segment.kind == "unresolved" else 1,

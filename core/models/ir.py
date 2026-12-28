@@ -5,12 +5,14 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from core.models.agentic import AgeStage, SpeakerKind
+from core.models.audiobook import SegmentAudioEffect
 from core.models.source import SourceSpan
 
 
 class RawScriptSegment(BaseModel):
     script: dict[str, str]
     confidence: float = Field(ge=0.0, le=1.0)
+    suggested_audio_effect: SegmentAudioEffect | None = None
     review_notes: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -36,6 +38,7 @@ class ScriptSegment(BaseModel):
     speaker_key_normalization: dict[str, object] | None = None
     speaker_key_review: dict[str, object] | None = None
     confidence: float = Field(ge=0.0, le=1.0)
+    suggested_audio_effect: SegmentAudioEffect | None = None
     review_notes: list[str] = Field(default_factory=list)
 
     @property

@@ -8,6 +8,18 @@
 6. In a separate pass, reread every unit's raw source in context and infer speakers and ages before comparing the prior annotations. Review ordinary registered speakers as well as uncertain ones. Inspect crowded conversations, interruptions, ambiguous titles and pronouns, nested/reported quotes, internal monologue, late reveals, one-line characters, age outliers and boundaries. Use a scoped independent reviewer where available. Reconcile differences with cited source records and update the annotations.
 7. During global review, compare recurring names, roles, scenes, and timelines across units. Check for unintended merges, duplicate records, date/age contradictions, unused or overly split ages, generic profiles, and recurring generic tags. Confirm that each spoken segment has an observed casting key, non-spoken spans require no voice, and the portable Script validates without TTS. Preserve issue history and explicitly report remaining uncertainties.
 
+## Audio effect suggestions
+
+Track the listening perspective as you read. Use one `suggested_audio_effect` per segment and place anchors at transitions between an effected voice and dry delivery.
+
+- `telephone` for the remote voice heard through a call. A person speaking into a phone can still be heard in the room.
+- `radio` for speech actually heard through an audible broadcast or radio receiver.
+- `memory` for a dramatized recollection heard from the viewpoint of a remembering character, such as a remembered line that returns in the present. Ordinary past-tense narration and neutral flashback scenes can stay dry.
+- `inner_monologue` for directly voiced, unspoken thoughts that the listener hears as the character's inner voice. Indirect summaries of feelings and spoken dialogue normally stay dry.
+- `null` for dry delivery, formatting, or evidence too weak to justify an effect. If multiple cues overlap, choose the one that best conveys the listening perspective. Record material uncertainty and the source line in the review.
+
+During unit review, check who can hear each voice and where it starts and ends. During global review, compare recurring devices and viewpoints so the same treatment is used where justified.
+
 ## Speaker-resolution pass
 
 1. Collect all unresolved segments and reread each exchange through its next clear speaker cue. Check later scenes for relevant revelations. For plausible named speakers, choose the best-supported one using turn order, continuity of action, addressee, role, knowledge, and intent. If two readings are equally plausible and the voice swap would not materially change the scene, make a consistent casting choice and record that it is provisional.

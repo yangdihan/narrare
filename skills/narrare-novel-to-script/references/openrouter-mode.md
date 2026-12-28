@@ -17,7 +17,7 @@ The runner:
 - creates and validates the immutable source manifest and chunk snapshot when absent;
 - skips Stage 1 only when every manifested chunk has a schema-valid context artifact and the character registry is valid;
 - skips each Stage 2 chunk only when its artifact matches the current chunk hash and revalidates successfully;
-- uses Stage 1 scene and character hints in Stage 2 prompts;
+- uses Stage 1 scene and character hints in Stage 2 prompts, which request a reviewable `suggested_audio_effect` per segment;
 - stops on an unresolved chunk instead of skipping it;
 - assembles and audits the complete script;
 - never starts voice assignment or TTS.

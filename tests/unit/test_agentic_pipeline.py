@@ -103,7 +103,7 @@ def test_checkpoint_recovery_and_targeted_repair(
     resumed = AgenticProject(project.directory)
     assert resumed.status()["ready_to_publish"]
     updated = expected["annotations"][0]
-    updated[1]["tags"] = ["amused", "pensive"]
+    updated[1]["suggested_audio_effect"] = "inner_monologue"
     resumed.annotate(first_unit, ANNOTATIONS.validate_python(updated))
     assert "stale" in resumed.status()["units"][0]["pending"]
     assert all("pending" not in item for item in resumed.status()["units"][1:])
@@ -114,7 +114,7 @@ def test_checkpoint_recovery_and_targeted_repair(
     with pytest.raises(ValueError, match="global semantic review is stale"):
         resumed.publish()
     resumed.review_global(old_artifact.global_review.review)
-    assert resumed.publish().segments[1].tags == ["amused", "pensive"]
+    assert resumed.publish().segments[1].suggested_audio_effect == "inner_monologue"
 
 
 def test_source_anchors_and_schema(tmp_path: Path) -> None:

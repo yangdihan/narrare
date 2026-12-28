@@ -153,6 +153,7 @@ def _normalize_segment(
             speaker_key_normalization=normalization,
             speaker_key_review=segment.speaker_key_review,
             confidence=segment.confidence,
+            suggested_audio_effect=segment.suggested_audio_effect,
             review_notes=segment.review_notes,
         ),
         _event(segment, "renamed", raw_key, canonical_name, normalization),

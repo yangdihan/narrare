@@ -6,6 +6,13 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+SegmentAudioEffect = Literal["telephone", "radio", "memory", "inner_monologue"]
+
+
+class SegmentAudioSettings(BaseModel):
+    effect: SegmentAudioEffect | None
+
+
 class AssemblyClipSelection(BaseModel):
     segment_id: str
     speaker: str
@@ -14,6 +21,7 @@ class AssemblyClipSelection(BaseModel):
     text_sha256: str
     audio_path: str
     take_manifest_path: str
+    audio_effect: SegmentAudioEffect | None = None
 
 
 class BackgroundMusicRange(BaseModel):

@@ -29,6 +29,7 @@ from core.models.agentic import (
     Reviewed,
     ReviewedUnit,
     Segment,
+    Tag,
 )
 from core.models.source import SourceSpan
 from storage.json_store import write_json_atomic
@@ -45,6 +46,7 @@ class HumanEdit(AgenticModel):
     age_stage: AgeStage | None = None
     new_character: Note | None = None
     tone_description: Note | None = Field(default=None, max_length=1000)
+    performance_tags: list[Tag] | None = Field(default=None, max_length=3)
     split_at: int | None = Field(default=None, gt=0)
 
 
@@ -99,7 +101,10 @@ def _edit_artifact(
         "kind": kind,
         "character_id": identity,
         "age_stage": (edit.age_stage or "unknown") if identity else None,
-        "tags": original.tags,
+        "tags": original.tags
+        if edit.performance_tags is None
+        else edit.performance_tags,
+        "suggested_audio_effect": original.suggested_audio_effect,
         "tone_description": edit.tone_description,
         "note": "Speaker or age remains uncertain after human review."
         if kind == "unresolved" or (identity and edit.age_stage in {None, "unknown"})
@@ -119,6 +124,11 @@ def _edit_artifact(
             following += 1
         if following == len(segments) or segments[following].kind == "formatting":
             raise ValueError("Merge requires an immediately following spoken segment.")
+        if (
+            original.suggested_audio_effect
+            != segments[following].suggested_audio_effect
+        ):
+            metadata["suggested_audio_effect"] = None
         end = segments[following].source_span.end
         replaced = following - index + 1
     bounds.append(end)

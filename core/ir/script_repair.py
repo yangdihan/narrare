@@ -122,6 +122,7 @@ def align_segments_forward(
                     source_span=SourceSpan(start=span_start, end=span_end),
                     script=raw.script,
                     confidence=raw.confidence,
+                    suggested_audio_effect=raw.suggested_audio_effect,
                     review_notes=raw.review_notes,
                 ),
             )
@@ -173,6 +174,7 @@ def align_segments_reverse(
                     source_span=SourceSpan(start=span_start, end=span_end),
                     script=raw.script,
                     confidence=raw.confidence,
+                    suggested_audio_effect=raw.suggested_audio_effect,
                     review_notes=raw.review_notes,
                 ),
             )
@@ -210,6 +212,7 @@ def renumber_segments(
             source_span=segment.source_span,
             script=segment.script,
             confidence=segment.confidence,
+            suggested_audio_effect=segment.suggested_audio_effect,
             review_notes=segment.review_notes,
         )
         for index, segment in enumerate(segments)

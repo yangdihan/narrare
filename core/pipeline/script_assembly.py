@@ -78,7 +78,11 @@ def run_script_assembly_workflow(
         if assembled_segments and shifted_segments:
             last_segment = assembled_segments[-1]
             first_segment = shifted_segments[0]
-            if last_segment.speaker == first_segment.speaker:
+            if (
+                last_segment.speaker == first_segment.speaker
+                and last_segment.suggested_audio_effect
+                == first_segment.suggested_audio_effect
+            ):
                 assembled_segments[-1] = _merge_boundary_segments(
                     last_segment,
                     first_segment,
@@ -167,6 +171,7 @@ def _shift_segment(segment: ScriptSegment, offset: int) -> ScriptSegment:
         ),
         script=segment.script,
         confidence=segment.confidence,
+        suggested_audio_effect=segment.suggested_audio_effect,
         review_notes=segment.review_notes,
     )
 
@@ -183,6 +188,7 @@ def _merge_boundary_segments(
         ),
         script={left.speaker: left.text + right.text},
         confidence=min(left.confidence, right.confidence),
+        suggested_audio_effect=left.suggested_audio_effect,
         review_notes=[
             *left.review_notes,
             *right.review_notes,

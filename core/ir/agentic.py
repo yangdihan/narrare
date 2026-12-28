@@ -212,7 +212,11 @@ def unit_revision(unit: Unit, segments: Iterable[Segment]) -> str:
         unit.model_dump_json(),
         *(
             item.model_dump_json(
-                exclude={"tone_description"} if item.tone_description is None else None
+                exclude={
+                    field
+                    for field in ("tone_description", "suggested_audio_effect")
+                    if getattr(item, field) is None
+                }
             )
             for item in segments
         ),

@@ -470,7 +470,8 @@ def test_script_converter_prompt_includes_stage1_metadata_for_attribution() -> N
 
     assert '"stage1_context"' in prompt
     assert '"canonical_name": "安德鲁·马丁"' in prompt
-    assert "Use Stage 1 context only to resolve speaker identity and aliases" in prompt
+    assert "Use Stage 1 context to resolve speaker identity and recognize scene cues" in prompt
+    assert '"suggested_audio_effect": null' in prompt
     assert "Never copy scene summaries" in prompt
 
 

@@ -102,7 +102,7 @@ RULES:
 - Output one JSON object with "context" and "character_registry_updates".
 - Treat previous and next context as reasoning context only.
 - Do not include overlap text as audiobook script text.
-- Keep summaries concise and evidence-backed.
+- Keep summaries concise and evidence-backed. When relevant, record transitions into calls, broadcasts, dramatized memories, and direct private thoughts in the scene summary for Stage 2.
 - Use existing character_id when the registry already contains the identity.
 - Use proposed_character_id only for a newly observed identity.
 - Put only globally stable identity names in stable_aliases.

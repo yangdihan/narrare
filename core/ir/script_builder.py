@@ -57,6 +57,7 @@ def derive_script_segments(
                 source_span=SourceSpan(start=span_start, end=end),
                 script=raw.script,
                 confidence=raw.confidence,
+                suggested_audio_effect=raw.suggested_audio_effect,
                 review_notes=raw.review_notes,
             )
         )
@@ -135,7 +136,10 @@ def merge_consecutive_same_speaker(
     current = segments[0]
 
     for segment in segments[1:]:
-        if segment.speaker != current.speaker:
+        if (
+            segment.speaker != current.speaker
+            or segment.suggested_audio_effect != current.suggested_audio_effect
+        ):
             merged.append(current)
             current = segment
             continue
@@ -148,6 +152,7 @@ def merge_consecutive_same_speaker(
             ),
             script={current.speaker: current.text + segment.text},
             confidence=min(current.confidence, segment.confidence),
+            suggested_audio_effect=current.suggested_audio_effect,
             review_notes=[
                 *current.review_notes,
                 *segment.review_notes,
@@ -210,6 +215,7 @@ def split_long_script_segments(
                     speaker_key_normalization=segment.speaker_key_normalization,
                     speaker_key_review=segment.speaker_key_review,
                     confidence=segment.confidence,
+                    suggested_audio_effect=segment.suggested_audio_effect,
                     review_notes=[
                         *segment.review_notes,
                         "Split to keep the TTS script within 500 Chinese characters.",
@@ -306,6 +312,7 @@ def _renumber_segments(
             source_span=segment.source_span,
             script=segment.script,
             confidence=segment.confidence,
+            suggested_audio_effect=segment.suggested_audio_effect,
             review_notes=segment.review_notes,
         )
         for index, segment in enumerate(segments)

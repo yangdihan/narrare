@@ -721,6 +721,7 @@ def _segment_context(segments: list[ScriptSegment]) -> list[dict[str, object]]:
         {
             "script": segment.script,
             "confidence": segment.confidence,
+            "suggested_audio_effect": segment.suggested_audio_effect,
             "review_notes": segment.review_notes,
             "source_span": segment.source_span.model_dump(),
         }
@@ -733,6 +734,7 @@ def _segments_to_raw(segments: list[ScriptSegment]) -> list[RawScriptSegment]:
         RawScriptSegment(
             script=segment.script,
             confidence=segment.confidence,
+            suggested_audio_effect=segment.suggested_audio_effect,
             review_notes=segment.review_notes,
         )
         for segment in segments

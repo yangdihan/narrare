@@ -331,6 +331,7 @@ def run_speaker_key_review_workflow(
                     "reason_code": review.reason_code,
                 },
                 confidence=segment.confidence,
+                suggested_audio_effect=segment.suggested_audio_effect,
                 review_notes=segment.review_notes,
             )
         )
@@ -728,6 +729,7 @@ def _enforce_final_speaker_keys(
                     "review_notes": event["review_notes"],
                 },
                 confidence=segment.confidence,
+                suggested_audio_effect=segment.suggested_audio_effect,
                 review_notes=segment.review_notes,
             )
         )

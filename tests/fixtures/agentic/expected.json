@@ -52,7 +52,7 @@
     ],
     [
       {"start": {"line": 5}, "kind": "narrator", "tags": ["reflective", "measured"]},
-      {"start": {"line": 6}, "kind": "character", "character_id": "character_lin", "age_stage": "child", "tags": ["curious", "tentative"]},
+      {"start": {"line": 6}, "kind": "character", "character_id": "character_lin", "age_stage": "child", "tags": ["curious", "tentative"], "suggested_audio_effect": "memory"},
       {"start": {"line": 6, "before": "八岁的"}, "kind": "narrator", "tags": ["warm", "observant"]},
       {"start": {"line": 7}, "kind": "character", "character_id": "character_zhou_qi", "tags": ["firm", "cautious"]},
       {"start": {"line": 7, "before": "周启按住"}, "kind": "narrator", "tags": ["restrained", "quiet"]}

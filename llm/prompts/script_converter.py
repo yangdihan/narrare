@@ -29,7 +29,7 @@ def build_script_converter_user_prompt(
         metadata["stage1_context"] = stage1_context
     stage1_rules = ""
     if stage1_context is not None:
-        stage1_rules = """- Use Stage 1 context only to resolve speaker identity and aliases.
+        stage1_rules = """- Use Stage 1 context to resolve speaker identity and recognize scene cues. Confirm effects against the source.
 - Prefer a stable speaker name from known_characters when the evidence supports it.
 - Never copy scene summaries, character metadata, or inferred prose into a script value.
 """
@@ -38,11 +38,13 @@ def build_script_converter_user_prompt(
             {
                 "script": {"narrator": "安德鲁·马丁说，"},
                 "confidence": 0.98,
+                "suggested_audio_effect": None,
                 "review_notes": [],
             },
             {
                 "script": {"安德鲁·马丁": "“谢谢，”"},
                 "confidence": 0.95,
+                "suggested_audio_effect": None,
                 "review_notes": [],
             },
         ]
@@ -58,6 +60,9 @@ OUTPUT SCHEMA:
 SEGMENTATION RULES:
 - Output one JSON object with a top-level "segments" array.
 - Each segment must contain exactly one "script" object with exactly one key.
+- Include "suggested_audio_effect" for each segment. Use null for ordinary delivery or uncertain evidence.
+- Suggest "telephone" for the audible voice transmitted over a call, "radio" for a voice from a broadcast, "memory" for dramatized recalled voices or passages, or "inner_monologue" for clearly voiced private thoughts.
+- Use scene context. A mention of a phone, memories, a past date, or thoughts does not justify an effect by itself. Keep dry setup and narration separate when the effect starts or ends.
 - Do not include source_span or segment_id. Narrare will derive those.
 - The single script value is original voice-bearing text copied from the chunk.
 - Concatenating all script values in order must reproduce the source chunk after removing whitespace and punctuation.
@@ -81,9 +86,9 @@ Source: 安德鲁·马丁说，“谢谢，”同时坐下。
 Output:
 {{
   "segments": [
-    {{"script": {{"narrator": "安德鲁·马丁说，"}}, "confidence": 0.98, "review_notes": []}},
-    {{"script": {{"安德鲁·马丁": "“谢谢，”"}}, "confidence": 0.95, "review_notes": []}},
-    {{"script": {{"narrator": "同时坐下。"}}, "confidence": 0.98, "review_notes": []}}
+    {{"script": {{"narrator": "安德鲁·马丁说，"}}, "confidence": 0.98, "suggested_audio_effect": null, "review_notes": []}},
+    {{"script": {{"安德鲁·马丁": "“谢谢，”"}}, "confidence": 0.95, "suggested_audio_effect": null, "review_notes": []}},
+    {{"script": {{"narrator": "同时坐下。"}}, "confidence": 0.98, "suggested_audio_effect": null, "review_notes": []}}
   ]
 }}
 
@@ -91,8 +96,8 @@ Source: “先生，我喜欢做家具。”安德鲁承认道。
 Output:
 {{
   "segments": [
-    {{"script": {{"安德鲁": "“先生，我喜欢做家具。”"}}, "confidence": 0.95, "review_notes": []}},
-    {{"script": {{"narrator": "安德鲁承认道。"}}, "confidence": 0.98, "review_notes": []}}
+    {{"script": {{"安德鲁": "“先生，我喜欢做家具。”"}}, "confidence": 0.95, "suggested_audio_effect": null, "review_notes": []}},
+    {{"script": {{"narrator": "安德鲁承认道。"}}, "confidence": 0.98, "suggested_audio_effect": null, "review_notes": []}}
   ]
 }}
 
@@ -125,7 +130,7 @@ def build_script_repair_user_prompt(
         metadata["stage1_context"] = stage1_context
     stage1_rules = ""
     if stage1_context is not None:
-        stage1_rules = """- Use Stage 1 context only to resolve speaker identity and aliases.
+        stage1_rules = """- Use Stage 1 context to resolve speaker identity and recognize scene cues. Confirm effects against the source.
 - Prefer a stable speaker name from known_characters when the evidence supports it.
 - Never copy scene summaries, character metadata, or inferred prose into a script value.
 """
@@ -134,11 +139,13 @@ def build_script_repair_user_prompt(
             {
                 "script": {"narrator": "安德鲁·马丁说，"},
                 "confidence": 0.98,
+                "suggested_audio_effect": None,
                 "review_notes": [],
             },
             {
                 "script": {"安德鲁·马丁": "“谢谢，”"},
                 "confidence": 0.95,
+                "suggested_audio_effect": None,
                 "review_notes": [],
             },
         ]
@@ -156,6 +163,9 @@ REPAIR RULES:
 - Output script segments only for the repair source span.
 - Do not include prefix or suffix context in the output.
 - Each segment must contain exactly one "script" object with exactly one key.
+- Include "suggested_audio_effect" for each segment. Use null for ordinary delivery or uncertain evidence.
+- Suggest "telephone" for the audible voice transmitted over a call, "radio" for a voice from a broadcast, "memory" for dramatized recalled voices or passages, or "inner_monologue" for clearly voiced private thoughts.
+- Use scene context. A mention of a phone, memories, a past date, or thoughts does not justify an effect by itself. Keep dry setup and narration separate when the effect starts or ends.
 - Do not include source_span or segment_id. Narrare will derive those.
 - The single script value is original voice-bearing text copied from the repair span.
 - Concatenating all script values in order must reproduce the repair span after removing whitespace and punctuation.

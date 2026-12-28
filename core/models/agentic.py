@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from core.models.audiobook import SegmentAudioEffect
 from core.models.source import SourceSpan
 
 AgeStage = Literal["infant", "child", "adolescent", "adult", "elderly", "unknown"]
@@ -60,6 +61,7 @@ class Delivery(AgenticModel):
     kind: SpeakerKind
     character_id: CharacterID | None = None
     age_stage: AgeStage | None = None
+    suggested_audio_effect: SegmentAudioEffect | None = None
     tags: list[Tag] = Field(default_factory=list, max_length=3)
     note: Note | None = None
 
@@ -71,6 +73,8 @@ class Delivery(AgenticModel):
         elif self.character_id is not None or self.age_stage is not None:
             raise ValueError("only a character delivery can have identity or age")
         if self.kind == "formatting":
+            if self.suggested_audio_effect is not None:
+                raise ValueError("formatting cannot carry an audio effect suggestion")
             if self.tags:
                 raise ValueError("formatting cannot carry performance tags")
         elif not 2 <= len({tag.casefold() for tag in self.tags}) == len(self.tags):
