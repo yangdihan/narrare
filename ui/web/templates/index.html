@@ -24,6 +24,14 @@
           Project ID
           <input id="project-id" type="text" autocomplete="off" />
         </label>
+        <label>
+          TTS backend
+          <select id="tts-backend">
+            <option value="kaggle-index" selected>Kaggle IndexTTS 2.5</option>
+            <option value="kaggle">Kaggle Qwen</option>
+            <option value="local">Local Qwen</option>
+          </select>
+        </label>
         <div class="global-audio-actions">
           <button id="generate-all-button" type="button" class="primary">
             generate all
@@ -40,6 +48,19 @@
         ></progress>
         <span id="global-status" class="status"></span>
       </section>
+
+      <details id="kaggle-controls" class="context-bar" hidden>
+        <summary>Kaggle connection and jobs</summary>
+        <div class="kaggle-actions">
+          <button id="kaggle-check" type="button">check connection</button>
+          <button id="kaggle-refresh" type="button">refresh jobs and voices</button>
+          <button id="kaggle-bootstrap" type="button">test GPU setup</button>
+          <label>Segments per run <input id="kaggle-batch-size" type="number" min="1" max="100" value="40" /></label>
+        </div>
+        <p id="kaggle-status" class="status" aria-live="polite"></p>
+        <div id="kaggle-jobs"></div>
+        <div id="kaggle-voices"></div>
+      </details>
 
       <section class="workspace" aria-label="Artifact comparison workspace">
         <article class="panel" data-panel="left">

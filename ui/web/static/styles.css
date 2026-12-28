@@ -798,3 +798,31 @@ li {
     grid-template-columns: 1fr;
   }
 }
+
+#kaggle-controls:not([hidden]) {
+  display: block;
+}
+
+.kaggle-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.kaggle-actions input {
+  width: 5rem;
+}
+
+#kaggle-jobs,
+#kaggle-voices {
+  overflow-wrap: anywhere;
+}
+
+#kaggle-voices label {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 0.35rem;
+}

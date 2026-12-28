@@ -31,6 +31,9 @@ const state = {
   projectId: storedProjectId() || DEFAULT_PROJECT_ID,
   currentJobId: "",
   currentJobOwner: "",
+  currentJobPath: "",
+  ttsBackend: "kaggle-index",
+  pollingJob: false,
   pollTimer: null,
   playbackQueue: [],
   playbackIndex: -1,
@@ -195,10 +198,15 @@ async function startStage3(ownerPanel) {
 function startPolling(job, ownerPanel) {
   if (state.pollTimer) clearInterval(state.pollTimer);
   state.currentJobId = job.job_id;
+  state.currentJobPath = job.remote
+    ? kagglePath(job.project_id) + "/jobs/" + job.job_id
+    : "/api/jobs/" + job.job_id;
   state.currentJobOwner = ownerPanel;
   syncGlobalAudioButtons();
   renderJobStatus(job);
-  state.pollTimer = setInterval(pollJob, 1000);
+  state.pollTimer = setInterval(() => {
+    pollJob().catch((error) => setStatus("global-status", error.message, true));
+  }, job.remote ? 3000 : 1000);
 }
 
 async function resumeActiveTtsJob() {
@@ -206,6 +214,10 @@ async function resumeActiveTtsJob() {
   const payload = await api(
     `/api/projects/${encodeURIComponent(state.projectId)}/audio/jobs/active`
   );
+  if (!payload.job) {
+    const remote = await api(kagglePath() + "/jobs");
+    payload.job = remote.jobs.find((job) => job.authorized && !job.terminal);
+  }
   if (!payload.job) return;
   const ownerPanel = ["left", "right"].find(
     (panel) => state.panelViews[panel] === "characters"
@@ -217,6 +229,7 @@ function stopPolling() {
   if (state.pollTimer) clearInterval(state.pollTimer);
   state.pollTimer = null;
   state.currentJobId = "";
+  state.currentJobPath = "";
   state.currentJobOwner = "";
   syncGlobalAudioButtons();
   const progress = el("global-job-progress");
@@ -224,12 +237,20 @@ function stopPolling() {
 }
 
 async function pollJob() {
-  if (!state.currentJobId) return;
-  const job = await api(`/api/jobs/${state.currentJobId}`);
-  renderJobStatus(job);
-  if (job.status === "complete" || job.status === "failed") {
-    stopPolling();
-    await refreshPanels();
+  if (!state.currentJobId || state.pollingJob) return;
+  const path = state.currentJobPath;
+  state.pollingJob = true;
+  try {
+    const job = await api(path);
+    if (path !== state.currentJobPath) return;
+    renderJobStatus(job);
+    if (job.terminal || job.status === "complete" || job.status === "failed") {
+      stopPolling();
+      await refreshPanels();
+      if (job.remote && el("kaggle-controls").open) await refreshKaggleControls();
+    }
+  } finally {
+    state.pollingJob = false;
   }
 }
 
@@ -240,15 +261,19 @@ function renderJobStatus(job) {
   const current = currentId ? ` · ${currentId}` : "";
   const speaker = job.current_speaker ? ` · ${job.current_speaker}` : "";
   const errors = job.errors?.length ? ` · ${job.errors.join("; ")}` : "";
-  const message = `${job.phase} ${job.status}${current}${speaker} · ${completed}/${total || "?"}${errors}`;
+  const batches = job.remote && job.batch_count
+    ? ` · Kaggle accepted ${job.submitted_batches}/${job.batch_count} batches`
+    : "";
+  const message = `${job.phase} ${job.status}${current}${speaker} · ${completed}/${total || "?"}${batches}${errors}`;
   const globalProgress = el("global-job-progress");
   if (globalProgress) {
     globalProgress.hidden = false;
     globalProgress.max = total || 1;
     globalProgress.value = completed;
   }
-  setStatus("global-status", message, job.status === "failed");
-  setPanelJobStatus(state.currentJobOwner, message, completed, total || 1, job.status === "failed");
+  const isError = ["failed", "partially_completed", "cancelled"].includes(job.status);
+  setStatus("global-status", message, isError);
+  setPanelJobStatus(state.currentJobOwner, message, completed, total || 1, isError);
 }
 
 function setPanelJobStatus(panel, message, value, max, isError) {
@@ -293,7 +318,7 @@ async function startGlobalAudioGeneration() {
   const payload = await api(
     `/api/projects/${encodeURIComponent(state.projectId)}/views/characters`
   );
-  if (!payload.tts_generation_enabled) {
+  if (!canGenerateTakes(payload)) {
     throw new Error(payload.tts_generation_status || "TTS generation is disabled");
   }
   const activeAssignments = (payload.assignments || []).filter(
@@ -312,14 +337,7 @@ async function startGlobalAudioGeneration() {
     ])
   );
   setStatus("global-status", "starting audio generation...");
-  const job = await api(
-    `/api/projects/${encodeURIComponent(state.projectId)}/audio/jobs`,
-    {
-      method: "POST",
-      body: JSON.stringify({ assignments, only_missing: true }),
-    }
-  );
-  startPolling(job, activeJobOwnerPanel());
+  await startTakeGeneration(state.projectId, { assignments, only_missing: true }, activeJobOwnerPanel());
 }
 
 async function startGlobalPlayback() {
@@ -497,7 +515,9 @@ function renderSampling(payload, panel) {
     status.classList.remove("error");
     status.textContent = "creating Qwen voice prompt...";
     try {
-      const response = await fetch("/api/voice-samples?" + parameters, {
+      const remote = state.ttsBackend !== "local";
+      const endpoint = remote ? kagglePath() + "/voice-samples?" : "/api/voice-samples?";
+      const response = await fetch(endpoint + parameters, {
         method: "POST",
         headers: { "Content-Type": audio.type || "application/octet-stream" },
         body: audio,
@@ -507,7 +527,12 @@ function renderSampling(payload, panel) {
         throw new Error(error.detail || response.statusText);
       }
       const result = await response.json();
-      status.textContent = "ready: " + result.profile_id;
+      if (remote) {
+        await authorizeKaggleJob(result, panel);
+        status.textContent = "See Kaggle jobs for voice preparation and playback.";
+      } else {
+        status.textContent = "ready: " + result.profile_id;
+      }
       await refreshPanels();
     } catch (error) {
       status.textContent = error.message;
@@ -870,6 +895,8 @@ function openAgenticReview(payload, segment, characters, operation, following) {
     age.append(new Option(value, value));
   }
   age.value = segment.age_stage || "unknown";
+  const tags = document.createElement("input");
+  tags.value = (segment.performance_tags || []).join(", ");
   const tone = document.createElement("textarea");
   tone.maxLength = 1000;
   tone.value = segment.tone_description || "";
@@ -900,7 +927,7 @@ function openAgenticReview(payload, segment, characters, operation, following) {
   status.setAttribute("role", "status");
   form.append(title, field(operation === "split" ? "Place the cursor where the script should split " : "Script ", preview));
   if (following) form.append(sectionBlock("Merge with next script", following.text));
-  form.append(field("Speaker ", speaker), nameField, ageField, field("Tone description ", tone), save, cancel, status);
+  form.append(field("Speaker ", speaker), nameField, ageField, field("Emotion tags (up to 3, comma separated) ", tags), field("Tone description ", tone), save, cancel, status);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const splitAt = Array.from(preview.value.slice(0, preview.selectionStart)).length;
@@ -911,6 +938,7 @@ function openAgenticReview(payload, segment, characters, operation, following) {
         body: JSON.stringify({
           revision: payload.review_revision, operation, segment_id: segment.segment_id,
           speaker: speaker.value, age_stage: age.value,
+          performance_tags: tags.value.split(/[,，、]/).map((tag) => tag.trim()).filter(Boolean),
           new_character: name.value.trim() || null, tone_description: tone.value.trim() || null,
           split_at: operation === "split" && splitAt ? splitAt : null,
         }),
@@ -1377,7 +1405,7 @@ function characterVoiceControl(payload, character, assignment, panel) {
   const sample = document.createElement("button");
   sample.type = "button";
   sample.textContent = "generate sample";
-  sample.disabled = !payload.tts_generation_enabled || !select.value;
+  sample.disabled = state.ttsBackend !== "local" || !payload.tts_generation_enabled || !select.value;
   sample.addEventListener("click", async () => {
     if (!select.value) return;
     try {
@@ -1423,7 +1451,7 @@ function systemVoiceCard(payload, speaker, assignment) {
   const sample = document.createElement("button");
   sample.type = "button";
   sample.textContent = "generate sample";
-  sample.disabled = !payload.tts_generation_enabled || !select.value || !assignment?.representative_text;
+  sample.disabled = state.ttsBackend !== "local" || !payload.tts_generation_enabled || !select.value || !assignment?.representative_text;
   sample.addEventListener("click", async () => {
     if (!select.value) return;
     try {
@@ -2068,7 +2096,7 @@ function renderScripts(payload, panel) {
         if (segment.tone_description) block.append(sectionBlock("Tone", segment.tone_description));
         const next = nextSpoken.get(segment.segment_id);
         block.append(
-          agenticReviewButton("Edit speaker and tone", () => openAgenticReview(payload, segment, characters, "assign")),
+          agenticReviewButton("Edit speaker and emotion", () => openAgenticReview(payload, segment, characters, "assign")),
           agenticReviewButton("Split", () => openAgenticReview(payload, segment, characters, "split"))
         );
         if (next) block.append(agenticReviewButton("Merge with next", () =>
@@ -2158,14 +2186,10 @@ function generateTakeButton(payload, segment, panel) {
   generateTake.addEventListener("click", async () => {
     generateTake.disabled = true;
     try {
-      const job = await api(
-        `/api/projects/${encodeURIComponent(payload.project_id)}/audio/segment-jobs`,
-        {
-          method: "POST",
-          body: JSON.stringify({ segment_id: segment.segment_id }),
-        }
-      );
-      startPolling(job, panel);
+      await startTakeGeneration(payload.project_id, {
+        segment_id: segment.segment_id, only_missing: false,
+      }, panel);
+      generateTake.disabled = false;
     } catch (error) {
       generateTake.disabled = false;
       setStatus("global-status", error.message, true);
@@ -2178,38 +2202,114 @@ function scriptAudioTakeControls(payload, segment) {
   const controls = document.createElement("div");
   controls.className = "script-take-controls";
   const takes = (segment.audio_takes || []).filter((take) => take.audio_url);
+  let effect = segment.audio_effect || "";
+  const effectLabel = document.createElement("label");
+  effectLabel.className = "script-take-picker";
+  effectLabel.textContent = "Audio effect";
+  const effectSelect = document.createElement("select");
+  const effectOptions = [
+    ["", "无滤镜"],
+    ["telephone", "电话音质"],
+    ["radio", "广播音质"],
+    ["memory", "回忆音效"],
+    ["inner_monologue", "内心独白音效"],
+  ];
+  const suggestion = effectOptions.find(([value]) => value === segment.suggested_audio_effect);
+  for (const [value, label] of effectOptions) {
+    effectSelect.append(new Option(label, value));
+  }
+  if (suggestion) {
+    effectLabel.textContent = `Audio effect · 建议：${suggestion[1]}`;
+  }
+  effectSelect.value = effect;
+  effectLabel.append(effectSelect);
+  const effectStatus = document.createElement("span");
+  effectStatus.className = "script-take-status";
+  effectStatus.setAttribute("role", "status");
+
+  const player = document.createElement("audio");
+  let previewTake = takes.find((take) => take.selected) || takes[0];
+  function loadPreview() {
+    if (!previewTake) return;
+    player.src = previewTake.audio_url + (effect ? `?effect=${effect}` : "");
+  }
+
+  effectSelect.addEventListener("change", async () => {
+    effectSelect.disabled = true;
+    effectStatus.textContent = "";
+    const nextEffect = effectSelect.value;
+    try {
+      await api(
+        `/api/projects/${encodeURIComponent(payload.project_id)}/segment-audio-effects/${encodeURIComponent(segment.segment_id)}`,
+        { method: "PUT", body: JSON.stringify({ effect: nextEffect || null }) }
+      );
+      effect = nextEffect;
+      segment.audio_effect = effect || null;
+      loadPreview();
+      effectStatus.textContent = "Effect saved";
+    } catch (error) {
+      effectSelect.value = effect;
+      effectStatus.textContent = error.message;
+    } finally {
+      effectSelect.disabled = false;
+    }
+  });
   if (!takes.length) {
     const status = document.createElement("span");
     status.className = "script-take-status";
     status.textContent = segment.stale_audio_take_count
       ? "Previous audio is stale — generate a new take"
       : "No audio take yet";
-    controls.appendChild(status);
+    controls.append(status, effectLabel, effectStatus);
     return controls;
   }
 
-  const selected = takes.find((take) => take.selected) || takes[0];
-  let selectedTakeNumber = selected.take_number;
-  const player = document.createElement("audio");
+  let selectedTakeNumber = segment.take_rejected ? 0 : previewTake.take_number;
   player.controls = true;
   player.preload = "none";
   player.className = "voice-audio script-take-player";
-  player.src = selected.audio_url;
+  loadPreview();
 
   const takeLabel = document.createElement("label");
   takeLabel.className = "script-take-picker";
   takeLabel.textContent = "Take";
   const takeSelect = document.createElement("select");
   takeSelect.setAttribute("aria-label", `Selected audio take for ${segment.segment_id}`);
+  const empty = new Option("Choose a take", "0");
+  empty.disabled = true;
+  takeSelect.append(empty);
   for (const take of takes) {
     const option = new Option(`Take ${take.take_number}`, String(take.take_number));
-    option.selected = take.take_number === selected.take_number;
+    option.selected = take.take_number === selectedTakeNumber;
     takeSelect.appendChild(option);
   }
+  takeSelect.value = String(selectedTakeNumber);
   takeLabel.appendChild(takeSelect);
   const status = document.createElement("span");
   status.className = "script-take-status";
-  status.textContent = "selected for final audiobook";
+  status.textContent = selectedTakeNumber ? "selected for final audiobook" : "take rejected";
+  const reject = document.createElement("button");
+  reject.type = "button";
+  reject.textContent = "reject take";
+  reject.disabled = !selectedTakeNumber;
+  reject.addEventListener("click", async () => {
+    reject.disabled = true;
+    takeSelect.disabled = true;
+    try {
+      await api(
+        `/api/projects/${encodeURIComponent(payload.project_id)}/audio-takes/${encodeURIComponent(segment.segment_id)}/reject`,
+        { method: "POST", body: JSON.stringify({ take_number: selectedTakeNumber }) }
+      );
+      selectedTakeNumber = 0;
+      takeSelect.value = "0";
+      status.textContent = "take rejected";
+    } catch (error) {
+      reject.disabled = false;
+      status.textContent = error.message;
+    } finally {
+      takeSelect.disabled = false;
+    }
+  });
   takeSelect.addEventListener("change", async () => {
     const selectedTake = takes.find(
       (take) => take.take_number === Number(takeSelect.value)
@@ -2226,9 +2326,10 @@ function scriptAudioTakeControls(payload, segment) {
           body: JSON.stringify({ take_number: selectedTake.take_number }),
         }
       );
-      player.src = selectedTake.audio_url;
-      player.load();
+      previewTake = selectedTake;
+      loadPreview();
       selectedTakeNumber = selectedTake.take_number;
+      reject.disabled = false;
       status.textContent = "selected for final audiobook";
     } catch (error) {
       takeSelect.value = String(selectedTakeNumber);
@@ -2238,7 +2339,7 @@ function scriptAudioTakeControls(payload, segment) {
       takeSelect.disabled = false;
     }
   });
-  controls.append(player, takeLabel, status);
+  controls.append(player, takeLabel, reject, status, effectLabel, effectStatus);
   return controls;
 }
 
@@ -2570,7 +2671,7 @@ function renderVoiceAssignment(payload, panel) {
       `${payload.assignments.length} speakers · ${payload.voice_profiles.length} voices · ${payload.script_artifact_path}`
     )
   );
-  if (!payload.tts_generation_enabled) {
+  if (!canGenerateTakes(payload)) {
     const warning = cardNode("info-card warning-card");
     const title = document.createElement("h3");
     title.textContent = "TTS disabled";
@@ -2632,7 +2733,6 @@ function voiceAssignmentCard(payload, assignment, panel) {
     select.appendChild(option);
   }
   select.value = assignment.voice_profile_id || "";
-  select.disabled = !payload.tts_generation_enabled;
   label.appendChild(select);
 
   const originalAudio = document.createElement("audio");
@@ -2651,18 +2751,18 @@ function voiceAssignmentCard(payload, assignment, panel) {
   sampleButton.className = "sample-button";
   sampleButton.type = "button";
   sampleButton.textContent = "generate sample";
-  sampleButton.disabled = !payload.tts_generation_enabled || !select.value;
+  sampleButton.disabled = state.ttsBackend !== "local" || !payload.tts_generation_enabled || !select.value;
 
   const rowStatus = document.createElement("span");
   rowStatus.className = "voice-row-status status";
-  if (!payload.tts_generation_enabled) {
+  if (!canGenerateTakes(payload)) {
     rowStatus.textContent = "CLI smoke pending";
   }
 
   select.addEventListener("change", (event) => {
     const profileId = event.target.value;
     state.voiceAssignments[assignment.speaker] = profileId;
-    sampleButton.disabled = !payload.tts_generation_enabled || !profileId;
+    sampleButton.disabled = state.ttsBackend !== "local" || !payload.tts_generation_enabled || !profileId;
     updateOriginalVoiceAudio(originalAudio, payload.voice_profiles, profileId);
     if (!profileId) {
       status.textContent = "unassigned";
@@ -2763,12 +2863,12 @@ function voiceAssignmentFooter(payload, panel) {
   button.className = "primary";
   button.type = "button";
   button.textContent = "generate audio takes";
-  button.disabled = !payload.tts_generation_enabled;
-  if (!payload.tts_generation_enabled) {
+  button.disabled = !canGenerateTakes(payload);
+  if (!canGenerateTakes(payload)) {
     status.textContent = payload.tts_generation_status || "CLI smoke pending";
   }
   button.addEventListener("click", async () => {
-    if (!payload.tts_generation_enabled) return;
+    if (!canGenerateTakes(payload)) return;
     const missing = payload.assignments
       .filter((assignment) => !state.voiceAssignments[assignment.speaker])
       .map((assignment) => assignment.speaker);
@@ -2780,17 +2880,9 @@ function voiceAssignmentFooter(payload, panel) {
     status.classList.remove("error");
     status.textContent = "starting audio generation...";
     try {
-      const job = await api(
-        `/api/projects/${encodeURIComponent(payload.project_id)}/audio/jobs`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            assignments: state.voiceAssignments,
-            only_missing: true,
-          }),
-        }
-      );
-      startPolling(job, panel);
+      await startTakeGeneration(payload.project_id, {
+        assignments: state.voiceAssignments, only_missing: true,
+      }, panel);
     } catch (error) {
       status.textContent = error.message;
       status.classList.add("error");
@@ -2893,6 +2985,7 @@ function fieldLine(label, value) {
 
 document.addEventListener("DOMContentLoaded", () => {
   populateViewSelects();
+  setupKaggleControls();
   syncGlobalAudioButtons();
   el("generate-all-button").addEventListener("click", () => {
     startGlobalAudioGeneration().catch((error) =>
@@ -2935,6 +3028,7 @@ document.addEventListener("DOMContentLoaded", () => {
     clearConcatSettings();
     await refreshPanels();
     await resumeActiveTtsJob();
+    if (el("kaggle-controls").open) await refreshKaggleControls();
   });
   el("project-id").addEventListener("input", (event) => {
     state.projectId = event.target.value.trim();
@@ -2942,3 +3036,229 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   loadSources().catch((error) => setStatus("global-status", error.message, true));
 });
+
+function kagglePath(projectId = state.projectId) {
+  return `/api/projects/${encodeURIComponent(projectId)}/kaggle`;
+}
+
+function canGenerateTakes(payload) {
+  return state.ttsBackend !== "local" || payload.tts_generation_enabled;
+}
+
+async function startTakeGeneration(projectId, payload, panel) {
+  if (state.ttsBackend !== "local") {
+    const job = await api(kagglePath(projectId) + "/jobs", {
+      method: "POST",
+      body: JSON.stringify({ ...payload, engine: state.ttsBackend === "kaggle-index" ? "index" : "qwen", batch_size: Number(el("kaggle-batch-size").value) }),
+    });
+    await authorizeKaggleJob(job, panel);
+    return;
+  }
+  const path = payload.segment_id ? "segment-jobs" : "jobs";
+  const job = await api(`/api/projects/${encodeURIComponent(projectId)}/audio/${path}`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  startPolling(job, panel);
+}
+
+async function authorizeKaggleJob(job, panel = "") {
+  if (job.terminal) {
+    renderJobStatus(job);
+    return;
+  }
+  const files = job.transfer_files.join("\n");
+  const transfer = files ? `\n\nVoice inputs and associated metadata\n${files}` : "";
+  const passages = job.total_segments
+    ? `\n\nThe private run includes ${job.total_segments} speech passage(s).`
+    : "\n\nThis setup check contains no voice inputs or script text.";
+  if (!window.confirm(`Submit to private Kaggle resources using ${job.phase}?${passages}${transfer}`)) {
+    setStatus("global-status", "Prepared locally. Open Kaggle jobs to submit it later.");
+    return;
+  }
+  const started = await api(kagglePath(job.project_id) + `/jobs/${job.job_id}/authorize`, {
+    method: "POST",
+    body: JSON.stringify({ confirmed: true }),
+  });
+  startPolling(started, panel);
+  if (el("kaggle-controls").open) await refreshKaggleControls();
+}
+
+function kaggleButton(label, callback) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      await callback();
+    } catch (error) {
+      setStatus("kaggle-status", error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
+async function refreshKaggleControls() {
+  if (!state.projectId) return;
+  const path = kagglePath();
+  const [jobs, inventory] = await Promise.allSettled([
+    api(path + "/jobs"), api(path + "/voices"),
+  ]);
+  if (path !== kagglePath()) return;
+  const jobsNode = el("kaggle-jobs");
+  jobsNode.replaceChildren();
+  if (jobs.status === "fulfilled") {
+    for (const job of jobs.value.jobs) {
+      const row = cardNode("info-card");
+      row.append(fieldLine(job.purpose.replaceAll("_", " "), job.status));
+      const summary = document.createElement("p");
+      summary.textContent = `${job.completed_segments} / ${job.total_segments} audio results · ${job.batch_count} GPU runs`;
+      row.append(summary);
+      if (!job.authorized && !job.terminal) {
+        row.append(kaggleButton("review and submit", () => authorizeKaggleJob(job)));
+      } else if (!job.terminal) {
+        row.append(kaggleButton("monitor", async () => startPolling(job, "")));
+      } else if (job.status !== "complete") {
+        if (job.executions.length) {
+          row.append(kaggleButton("recover existing run", async () => {
+            const resumed = await api(path + `/jobs/${job.job_id}/recover`, { method: "POST" });
+            startPolling(resumed, "");
+          }));
+        }
+        row.append(kaggleButton("prepare retry", async () => {
+          const retry = await api(path + `/jobs/${job.job_id}/retry`, { method: "POST" });
+          await authorizeKaggleJob(retry);
+        }));
+      }
+      for (const error of job.errors) row.append(fieldLine("Failure", error));
+      for (const execution of job.executions) {
+        const link = document.createElement("a");
+        link.textContent = "Kaggle execution";
+        const [owner, slug, version] = execution.split("/");
+        link.href = `https://www.kaggle.com/code/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}`;
+        link.target = "_blank";
+        link.rel = "noreferrer";
+        row.append(link, document.createTextNode(` · version ${version} `));
+      }
+      for (const dataset of job.datasets) {
+        const link = document.createElement("a");
+        link.href = "https://www.kaggle.com/datasets/" + dataset.split("/").map(encodeURIComponent).join("/");
+        link.textContent = "Private voice snapshot";
+        link.target = "_blank";
+        link.rel = "noreferrer";
+        row.append(link);
+      }
+      for (const [voice, url] of Object.entries(job.previews)) {
+        if (!url) continue;
+        const player = document.createElement("audio");
+        player.src = url;
+        player.controls = true;
+        player.preload = "none";
+        row.append(audioBlock(voice, player));
+      }
+      jobsNode.append(row);
+    }
+  } else {
+    jobsNode.textContent = jobs.reason.message;
+  }
+
+  const voicesNode = el("kaggle-voices");
+  voicesNode.replaceChildren();
+  if (inventory.status !== "fulfilled") {
+    voicesNode.textContent = inventory.reason.message;
+    return;
+  }
+  const group = document.createElement("details");
+  const title = document.createElement("summary");
+  title.textContent = "Voice compatibility";
+  group.append(title);
+  const selected = new Set();
+  const validate = kaggleButton("validate selected voices", async () => {
+    if (!selected.size) throw new Error("Choose voices to validate.");
+    const job = await api(path + "/jobs", {
+      method: "POST",
+      body: JSON.stringify({ purpose: "validation", voice_ids: [...selected] }),
+    });
+    await authorizeKaggleJob(job);
+  });
+  group.append(validate);
+  for (const voice of inventory.value.profiles) {
+    const label = document.createElement("label");
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.disabled = ["missing or invalid asset", "model incompatibility"].includes(voice.status);
+    check.addEventListener("change", () => {
+      if (check.checked) selected.add(voice.voice_id);
+      else selected.delete(voice.voice_id);
+    });
+    label.append(check, document.createTextNode(` ${voice.display_name} · ${voice.status}`));
+    const row = document.createElement("p");
+    row.append(label);
+    if (voice.warnings.length) row.title = voice.warnings.join("\n");
+    if (voice.preview_url) {
+      const player = document.createElement("audio");
+      player.src = voice.preview_url;
+      player.controls = true;
+      player.preload = "none";
+      row.append(player);
+    }
+    group.append(row);
+  }
+  voicesNode.append(group);
+}
+
+function setupKaggleControls() {
+  const select = el("tts-backend");
+  const controls = el("kaggle-controls");
+  function apply() {
+    state.ttsBackend = select.value;
+    controls.hidden = state.ttsBackend === "local";
+    if (controls.hidden) controls.open = false;
+  }
+  try {
+    const saved = window.localStorage.getItem("narrare.ttsBackend.v2");
+    if (Array.from(select.options).some((option) => option.value === saved)) select.value = saved;
+  } catch (_error) {
+    // Backend selection works without local storage.
+  }
+  apply();
+  window.addEventListener("online", () => {
+    const check = state.currentJobId ? pollJob() : resumeActiveTtsJob();
+    check.catch((error) => setStatus("global-status", error.message, true));
+  });
+  select.addEventListener("change", async () => {
+    apply();
+    try { window.localStorage.setItem("narrare.ttsBackend.v2", select.value); } catch (_error) {}
+    try {
+      await refreshPanels();
+      await resumeActiveTtsJob();
+    } catch (error) {
+      setStatus("global-status", error.message, true);
+    }
+  });
+  const safe = (callback) => () => callback().catch((error) =>
+    setStatus("kaggle-status", error.message, true)
+  );
+  el("kaggle-check").addEventListener("click", safe(async () => {
+    setStatus("kaggle-status", "Checking Kaggle…");
+    const result = await api("/api/kaggle/preflight");
+    const quota = result.gpu_quota;
+    const gpu = quota
+      ? ` · ${quota.remaining_hours.toFixed(2)} of ${quota.allowed_hours.toFixed(2)} GPU hours available`
+      : " · GPU quota unavailable";
+    setStatus("kaggle-status", `Connected as ${result.account}${gpu}`);
+  }));
+  el("kaggle-refresh").addEventListener("click", safe(refreshKaggleControls));
+  controls.addEventListener("toggle", safe(async () => {
+    if (controls.open) await refreshKaggleControls();
+  }));
+  el("kaggle-bootstrap").addEventListener("click", safe(async () => {
+    const job = await api(kagglePath() + "/jobs", {
+      method: "POST", body: JSON.stringify({ purpose: "bootstrap" }),
+    });
+    await authorizeKaggleJob(job);
+  }));
+}

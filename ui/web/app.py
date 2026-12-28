@@ -10,10 +10,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from queue import Queue
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -26,6 +27,8 @@ from core.models.audiobook import (
     ConcatSettingsArtifact,
     ScriptPauseOverride,
     ScriptPauseSelection,
+    SegmentAudioEffect,
+    SegmentAudioSettings,
 )
 from core.models.character import CharacterCurationAddition, CharacterCurationUpdate
 from core.models.ir import ScriptSegment
@@ -55,6 +58,7 @@ from core.pipeline.chunk_context_profiler import (
     run_chunk_context_profiler_workflow,
 )
 from core.pipeline.chunking import load_manifested_source_text, run_chunking_workflow
+from core.pipeline.kaggle_jobs import KaggleJobs, VALIDATION_PROJECT, wait_for_job
 from core.pipeline.qwen_tts import qwen_delete_readiness_report
 from core.pipeline.script_artifact_selection import (
     InvalidAgenticScript,
@@ -70,6 +74,11 @@ from core.pipeline.script_conversion import (
     ScriptProgress,
     run_script_conversion_workflow,
 )
+from core.pipeline.segment_audio_effects import (
+    load_segment_audio_effect,
+    render_segment_audio_preview,
+    save_segment_audio_effect,
+)
 from core.pipeline.speaker_key_review import (
     DEFAULT_REVIEW_MAX_OUTPUT_TOKENS,
     SpeakerKeyReviewProgress,
@@ -82,6 +91,7 @@ from core.pipeline.voice_assignment import (
     generate_audio_take,
     generate_voice_sample,
     list_audio_takes,
+    reject_selected_audio_take,
     run_audio_generation_workflow,
     save_voice_assignments,
     select_audio_take,
@@ -98,6 +108,9 @@ from core.validation.script_integrity import (
 from storage.json_store import write_json
 from storage.workspace import Workspace
 from tts.dummy import DummyTTSAdapter
+from tts.kaggle.client import KaggleClient, KaggleError
+from tts.kaggle.contract import Job, TERMINAL_STATES
+from tts.kaggle.inventory import compatibility_inventory
 from tts.qwen.adapter import QwenTTSAdapter
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -167,6 +180,20 @@ class AudioGenerationJobRequest(BaseModel):
 
 class SegmentAudioTakeJobRequest(BaseModel):
     segment_id: str
+
+
+class KaggleJobRequest(BaseModel):
+    engine: Literal["index", "qwen"] = "index"
+    purpose: Literal["synthesis", "validation", "bootstrap"] = "synthesis"
+    assignments: dict[str, str] | None = None
+    segment_id: str | None = None
+    voice_ids: list[str] | None = None
+    only_missing: bool = True
+    batch_size: int = Field(default=40, ge=1, le=100)
+
+
+class KaggleAuthorizationRequest(BaseModel):
+    confirmed: bool = False
 
 
 class AudioTakeSelectionRequest(BaseModel):
@@ -391,6 +418,8 @@ def create_app(
     app.state.audio_generation_queue = SerialAudioGenerationQueue()
     app.state.tts_adapter_name = tts_adapter_name
     app.state.voice_root = app.state.voice_inventory_path.parent
+    app.state.kaggle_threads = {}
+    app.state.kaggle_lock = threading.Lock()
 
     templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
     app.mount(
@@ -660,6 +689,150 @@ def create_app(
         job = registry.latest_active(project_id, "tts")
         return {"job": job.to_dict() if job is not None else None}
 
+    @app.get("/api/kaggle/preflight")
+    def kaggle_preflight() -> dict[str, Any]:
+        try:
+            return KaggleClient().preflight()
+        except KaggleError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/kaggle/voices")
+    def kaggle_voice_inventory(request: Request, project_id: str) -> dict[str, Any]:
+        service = _kaggle_service(request, project_id)
+        try:
+            inventory = compatibility_inventory(service.inventory)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        validation = _kaggle_service(request, VALIDATION_PROJECT)
+        evidence = {}
+        for source in (service, validation):
+            for job in source.list():
+                if job.batches and job.batches[0].manifest.purpose == "validation":
+                    for voice in source.report(job.job_id)["voices"]:
+                        if voice.get("tests"):
+                            voice["preview_url"] = _audio_url(
+                                source.workspace, voice["preview_path"]
+                            )
+                            evidence.setdefault(
+                                (voice["voice_id"], voice["sha256"]), voice
+                            )
+        for voice in inventory["profiles"]:
+            observed = evidence.get((voice["voice_id"], voice["sha256"]))
+            if observed:
+                voice.update(observed)
+        return inventory
+
+    @app.get("/api/projects/{project_id}/kaggle/jobs")
+    def kaggle_list_jobs(request: Request, project_id: str) -> dict[str, Any]:
+        service = _kaggle_service(request, project_id)
+        jobs = service.list()
+        for job in jobs:
+            if job.authorized and job.state not in TERMINAL_STATES:
+                _monitor_kaggle(request.app, service, job.job_id)
+        return {"jobs": [_kaggle_job_payload(service, job) for job in jobs]}
+
+    @app.post("/api/projects/{project_id}/kaggle/jobs")
+    def prepare_kaggle_job(
+        request: Request,
+        project_id: str,
+        payload: KaggleJobRequest,
+    ) -> dict[str, Any]:
+        service = _kaggle_service(request, project_id)
+        try:
+            if payload.purpose == "bootstrap":
+                job = service.prepare_bootstrap()
+            elif payload.purpose == "validation":
+                job = service.prepare_validation(payload.voice_ids)
+            else:
+                if payload.assignments is not None:
+                    save_voice_assignments(
+                        project_id,
+                        payload.assignments,
+                        workspace_root=service.workspace.root,
+                    )
+                job = service.prepare_audio(
+                    only_missing=payload.only_missing,
+                    segment_ids={payload.segment_id} if payload.segment_id else None,
+                    batch_size=payload.batch_size,
+                    engine=payload.engine,
+                )
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _kaggle_job_payload(service, job)
+
+    @app.get("/api/projects/{project_id}/kaggle/jobs/{job_id}")
+    def kaggle_job(request: Request, project_id: str, job_id: str) -> dict[str, Any]:
+        service = _kaggle_service(request, project_id)
+        job = _get_kaggle_job(service, job_id)
+        if job.authorized and job.state not in TERMINAL_STATES:
+            _monitor_kaggle(request.app, service, job.job_id)
+        return _kaggle_job_payload(service, job)
+
+    @app.post("/api/projects/{project_id}/kaggle/jobs/{job_id}/{action}")
+    def change_kaggle_job(
+        request: Request,
+        project_id: str,
+        job_id: str,
+        action: Literal["authorize", "recover", "retry"],
+        authorization: KaggleAuthorizationRequest | None = None,
+    ) -> dict[str, Any]:
+        service = _kaggle_service(request, project_id)
+        _get_kaggle_job(service, job_id)
+        try:
+            if action == "retry":
+                job = service.retry(job_id)
+            elif action == "recover":
+                job = service.recover(job_id)
+            else:
+                if (
+                    request.headers.get("content-type", "").split(";")[0]
+                    != "application/json"
+                    or authorization is None
+                    or not authorization.confirmed
+                ):
+                    raise HTTPException(
+                        403, "Explicit Kaggle upload confirmation is required."
+                    )
+                job = service.authorize(job_id)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if job.authorized and job.state not in TERMINAL_STATES:
+            _monitor_kaggle(request.app, service, job.job_id)
+        return _kaggle_job_payload(service, job)
+
+    @app.post("/api/projects/{project_id}/kaggle/voice-samples")
+    async def prepare_kaggle_voice(
+        request: Request,
+        project_id: str,
+        filename: str,
+        language: str,
+        transcript: str,
+    ) -> dict[str, Any]:
+        service = _kaggle_service(request, project_id)
+        with tempfile.TemporaryDirectory(prefix="narrare-reference-") as temporary:
+            path = Path(temporary) / "reference"
+            size = 0
+            with path.open("wb") as output:
+                async for data in request.stream():
+                    size += len(data)
+                    if size > 32 * 2**20:
+                        raise HTTPException(
+                            413, "Reference audio must be 32 MiB or smaller."
+                        )
+                    output.write(data)
+            if not size:
+                raise HTTPException(400, "Reference audio is empty.")
+            try:
+                job = service.prepare_voice(
+                    path,
+                    filename=filename,
+                    transcript=transcript,
+                    language=language,
+                )
+            except (ValueError, OSError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _kaggle_job_payload(service, job)
+
     @app.get("/api/projects/{project_id}/audio/playlist")
     def get_audio_playlist(request: Request, project_id: str) -> dict[str, Any]:
         payload = _scripts_view(_workspace(request, project_id), None)
@@ -682,12 +855,15 @@ def create_app(
             if selected_take is None:
                 missing_segment_ids.append(str(segment.get("segment_id", "")))
                 continue
+            audio_url = selected_take["audio_url"]
+            if segment["audio_effect"] is not None:
+                audio_url += f"?effect={segment['audio_effect']}"
             items.append(
                 {
                     "segment_id": segment["segment_id"],
                     "speaker": segment.get("display_name") or segment["speaker"],
                     "take_number": selected_take["take_number"],
-                    "audio_url": selected_take["audio_url"],
+                    "audio_url": audio_url,
                 }
             )
         return {
@@ -1095,12 +1271,49 @@ def create_app(
             "selected_take_number": selections.selected_take_by_segment[segment_id],
         }
 
+    @app.post("/api/projects/{project_id}/audio-takes/{segment_id}/reject")
+    def reject_take_endpoint(
+        request: Request,
+        project_id: str,
+        segment_id: str,
+        payload: AudioTakeSelectionRequest,
+    ) -> dict[str, str]:
+        try:
+            reject_selected_audio_take(
+                project_id,
+                segment_id,
+                payload.take_number,
+                workspace_root=_state_path(request, "workspace_root"),
+            )
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"segment_id": segment_id}
+
+    @app.put("/api/projects/{project_id}/segment-audio-effects/{segment_id}")
+    def set_segment_audio_effect(
+        request: Request,
+        project_id: str,
+        segment_id: str,
+        settings: SegmentAudioSettings,
+    ) -> SegmentAudioSettings:
+        workspace = _workspace(request, project_id)
+        script = _continuous_script_payload(workspace)
+        if script is None or not any(
+            segment["segment_id"] == segment_id
+            and segment.get("speaker_kind") != "formatting"
+            for segment in script["segments"]
+        ):
+            raise HTTPException(status_code=404, detail="spoken segment not found")
+        save_segment_audio_effect(workspace, segment_id, settings)
+        return settings
+
     @app.get("/api/projects/{project_id}/audio-file/{audio_path:path}")
     def get_audio_file(
         request: Request,
         project_id: str,
         audio_path: str,
-    ) -> FileResponse:
+        effect: SegmentAudioEffect | None = None,
+    ) -> Response:
         workspace = _workspace(request, project_id)
         audio_root = workspace.audio_dir.resolve()
         target = (audio_root / audio_path).resolve()
@@ -1108,6 +1321,18 @@ def create_app(
             raise HTTPException(status_code=400, detail="audio path escapes project")
         if not target.exists() or target.suffix.lower() != ".wav":
             raise HTTPException(status_code=404, detail="audio file not found")
+        if effect is not None:
+            if workspace.audio_takes_dir.resolve() not in target.parents:
+                raise HTTPException(
+                    status_code=400, detail="effect requires an audio take"
+                )
+            try:
+                audio = render_segment_audio_preview(target, effect)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=422, detail="cannot filter audio take"
+                ) from exc
+            return Response(audio, media_type="audio/wav")
         return FileResponse(target, media_type="audio/wav")
 
     @app.get("/api/voice-profiles/{profile_id}/sample")
@@ -1127,6 +1352,93 @@ def create_app(
         return FileResponse(target, media_type=media_type)
 
     return app
+
+
+def _kaggle_service(request: Request, project_id: str) -> KaggleJobs:
+    if not re.fullmatch(r"[\w.-]+", project_id) or project_id in {".", ".."}:
+        raise HTTPException(400, "Invalid project ID.")
+    return KaggleJobs(
+        _workspace(request, project_id), _state_path(request, "voice_inventory_path")
+    )
+
+
+def _get_kaggle_job(service: KaggleJobs, job_id: str) -> Job:
+    try:
+        return service.get(job_id)
+    except (OSError, ValueError):
+        raise HTTPException(404, "Kaggle job not found.") from None
+
+
+def _kaggle_job_payload(service: KaggleJobs, job: Job) -> dict[str, Any]:
+    batches = job.batches
+    return {
+        "job_id": job.job_id,
+        "project_id": job.project_id,
+        "phase": (
+            "Kaggle IndexTTS 2.5"
+            if batches and batches[0].manifest.model_id == "IndexTeam/IndexTTS-2.5"
+            else "Kaggle Qwen"
+        ),
+        "status": job.state,
+        "authorized": job.authorized,
+        "remote": True,
+        "purpose": batches[0].manifest.purpose if batches else "synthesis",
+        "terminal": job.state in TERMINAL_STATES,
+        "total_segments": sum(len(batch.manifest.segments) for batch in batches),
+        "completed_segments": len(job.imported),
+        "batch_count": len(batches),
+        "submitted_batches": sum(
+            batch.submitted_version is not None for batch in batches
+        ),
+        "completed_batches": sum(batch.state == "complete" for batch in batches),
+        "transfer_files": job.transfer_files,
+        "errors": list(
+            dict.fromkeys(
+                [f"{key}: {value}" for key, value in job.failures.items()]
+                + [batch.error for batch in batches if batch.error]
+            )
+        ),
+        "executions": [
+            f"{job.owner}/{job.kernel_slug(batch)}/{batch.submitted_version}"
+            for batch in batches
+            if batch.submitted_version
+        ],
+        "datasets": sorted(
+            {
+                f"{job.owner}/{batch.manifest.dataset_slug}"
+                for batch in batches
+                if job.owner and batch.dataset_verified and batch.manifest.dataset_slug
+            }
+        ),
+        "previews": (
+            {
+                key: _audio_url(service.workspace, path)
+                for key, path in job.imported.items()
+            }
+            if batches and batches[0].manifest.purpose != "synthesis"
+            else {}
+        ),
+    }
+
+
+def _monitor_kaggle(app: FastAPI, service: KaggleJobs, job_id: str) -> None:
+    key = (service.workspace.project_id, job_id)
+
+    def run() -> None:
+        try:
+            wait_for_job(service, job_id)
+        finally:
+            with app.state.kaggle_lock:
+                app.state.kaggle_threads.pop(key, None)
+
+    with app.state.kaggle_lock:
+        if key in app.state.kaggle_threads:
+            return
+        worker = threading.Thread(
+            target=run, name=f"narrare-kaggle-{job_id}", daemon=True
+        )
+        app.state.kaggle_threads[key] = worker
+        worker.start()
 
 
 def _run_stage1_job(
@@ -2246,7 +2558,7 @@ def _segments_with_audio_takes(
             )
         ]
         selected_take_number = selected_take_numbers.get(segment_id)
-        if selected_take_number is not None and not any(
+        if selected_take_number not in (None, 0) and not any(
             take.take_number == selected_take_number for take in takes
         ):
             selected_take_number = None
@@ -2257,6 +2569,7 @@ def _segments_with_audio_takes(
         output.append(
             {
                 **segment,
+                "audio_effect": load_segment_audio_effect(workspace, segment_id),
                 "audio_takes": [
                     {
                         "take_number": take.take_number,
@@ -2267,6 +2580,7 @@ def _segments_with_audio_takes(
                     for take in takes
                 ],
                 "stale_audio_take_count": len(historical_takes) - len(takes),
+                "take_rejected": selected_take_number == 0,
             }
         )
     return output
@@ -2511,7 +2825,7 @@ def _audio_url(workspace: Workspace, path: str | None) -> str | None:
         relative = target.resolve().relative_to(audio_root)
     except ValueError:
         return None
-    return f"/api/projects/{workspace.project_id}/audio-file/{relative.as_posix()}"
+    return f"/api/projects/{quote(workspace.project_id)}/audio-file/{quote(relative.as_posix())}"
 
 
 def _voice_profile_payloads(

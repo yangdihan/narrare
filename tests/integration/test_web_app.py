@@ -667,6 +667,28 @@ def test_web_voice_assignment_view_preview_and_audio_job(tmp_path: Path) -> None
     assert takes[0]["selected"] is True
     assert client.get(takes[0]["audio_url"]).status_code == 200
 
+    segment_id = scripts["segments"][0]["segment_id"]
+    effect_url = f"/api/projects/fixture_project/segment-audio-effects/{segment_id}"
+    original_url = takes[0]["audio_url"]
+    original_audio = client.get(original_url).content
+    for effect in ("telephone", "radio", "memory", "inner_monologue", None):
+        saved = client.put(effect_url, json={"effect": effect})
+        assert saved.status_code == 200
+        refreshed = client.get("/api/projects/fixture_project/views/scripts").json()
+        assert refreshed["segments"][0]["audio_effect"] == effect
+        playlist = client.get("/api/projects/fixture_project/audio/playlist").json()
+        preview_url = playlist["items"][0]["audio_url"]
+        expected_url = f"{original_url}?effect={effect}" if effect else original_url
+        assert preview_url == expected_url
+        preview = client.get(preview_url)
+        assert preview.status_code == 200
+        assert preview.headers["content-type"] == "audio/wav"
+        if effect:
+            assert preview.content != original_audio
+        if effect in ("memory", "inner_monologue"):
+            assert len(preview.content) > len(original_audio)
+        assert client.get(original_url).content == original_audio
+
     single_take_job = client.post(
         "/api/projects/fixture_project/audio/segment-jobs",
         json={"segment_id": scripts["segments"][0]["segment_id"]},

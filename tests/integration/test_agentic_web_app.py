@@ -63,6 +63,8 @@ def test_portable_script_to_age_specific_audio(
             item["display_name"] == "林遥"
             and item["age_stage"] == "child"
             and item["performance_tags"] == ["curious", "tentative"]
+            and item["suggested_audio_effect"] == "memory"
+            and item["audio_effect"] is None
             for item in scripts["segments"]
         )
         characters = client.get(f"{api}/views/characters").json()
@@ -109,9 +111,10 @@ def test_portable_script_to_age_specific_audio(
             for group in takes.values()
             for take in group
         )
-        assert len(
-            build_assembly_manifest("fog_bell", workspace_root=workspace).clips
-        ) == len(takes)
+        assembly = build_assembly_manifest("fog_bell", workspace_root=workspace)
+        assert len(assembly.clips) == len(takes)
+        assert all(clip.audio_effect is None for clip in assembly.clips)
+        assert all("?effect=" not in item["audio_url"] for item in playlist["items"])
 
         changed = client.post(
             f"{api}/voice-assignments",
@@ -186,6 +189,7 @@ def test_human_review_resolves_splits_and_merges(
         "new_character": "Human-reviewed speaker",
         "age_stage": "adult",
         "tone_description": "Quiet but emphatic.",
+        "performance_tags": ["restrained", "fearful"],
     }
     assert client.post(endpoint, json=request).status_code == 200
     assert client.post(endpoint, json=request).status_code == 400
@@ -196,6 +200,7 @@ def test_human_review_resolves_splits_and_merges(
         if item["segment_id"] == request["segment_id"]
     )
     assert assigned["tone_description"] == request["tone_description"]
+    assert assigned["performance_tags"] == request["performance_tags"]
     assert assigned["display_name"] == request["new_character"]
     request.update(
         revision=script["review_revision"],
