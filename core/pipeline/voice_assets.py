@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import shutil
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from core.models.voice import VoiceInventoryArtifact, VoiceProfile
 from storage.json_store import write_json
@@ -68,7 +68,28 @@ def load_voice_inventory(
     path = Path(voice_inventory_path)
     if not path.exists():
         raise RuntimeError(f"voice inventory not found: {path}")
-    return VoiceInventoryArtifact.model_validate_json(path.read_text(encoding="utf-8"))
+    inventory = VoiceInventoryArtifact.model_validate_json(
+        path.read_text(encoding="utf-8")
+    )
+    for profile in inventory.profiles:
+        profile.prompt_path = str(
+            resolve_voice_asset(path, profile.prompt_path, "prompts")
+        )
+        if profile.sample_path:
+            profile.sample_path = str(
+                resolve_voice_asset(path, profile.sample_path, "samples")
+            )
+    return inventory
+
+
+def resolve_voice_asset(inventory: Path, reference: str, directory: str) -> Path:
+    path = Path(reference)
+    if path.is_file():
+        return path
+    # A copied library keeps its filenames even when Windows drive letters or
+    # separators in its inventory are meaningless on the current machine.
+    portable = inventory.parent / directory / PureWindowsPath(reference).name
+    return portable if portable.is_file() else path
 
 
 def _copy_sample_files(

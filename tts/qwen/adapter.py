@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import soundfile as sf
-import torch
 
 from tts.base import SynthesisRequest, SynthesisResult
 from tts.qwen.audio import convert_audio
@@ -85,6 +84,8 @@ class QwenTTSAdapter:
             ref_text=transcript,
             x_vector_only_mode=x_vector_only_mode,
         )
+        import torch
+
         payload = {"items": [asdict(item) for item in items]}
         torch.save(payload, output)
         return output
@@ -101,6 +102,8 @@ class QwenTTSAdapter:
         if self._model is not None:
             return self._model
 
+        import torch
+
         _disable_transformers_optional_sklearn()
         from qwen_tts import Qwen3TTSModel, VoiceClonePromptItem
 
@@ -116,14 +119,11 @@ class QwenTTSAdapter:
     def _load_voice_prompt(self, voice_prompt_path: Path):
         if self._voice_item_cls is None:
             self._load_model(self.model_path)
-        try:
-            prompt_payload = torch.load(
-                voice_prompt_path,
-                map_location="cpu",
-                weights_only=True,
-            )
-        except TypeError:
-            prompt_payload = torch.load(voice_prompt_path, map_location="cpu")
+        import torch
+
+        prompt_payload = torch.load(
+            voice_prompt_path, map_location="cpu", weights_only=True
+        )
         allowed_fields = {field.name for field in fields(self._voice_item_cls)}
         return [
             self._voice_item_cls(
@@ -165,6 +165,8 @@ def _disable_transformers_optional_sklearn() -> None:
 
 
 def _resolve_device(device: str) -> str:
+    import torch
+
     normalized = device.lower()
     if normalized == "auto":
         if torch.cuda.is_available():

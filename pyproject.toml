@@ -4,27 +4,34 @@ version = "0.1.0"
 description = "Local-first human-in-the-loop audiobook production workflow."
 requires-python = ">=3.11"
 dependencies = [
-  "accelerate==1.12.0",
   "fastapi>=0.115",
+  "filelock>=3.15",
   "jinja2>=3",
   "librosa>=0.10",
   "numpy==2.2.6",
-  "onnxruntime>=1.23",
   "pydantic>=2",
   "PyYAML>=6",
   "openai>=2",
-  "safetensors>=0.4",
   "scipy==1.15.3",
   "soundfile>=0.12",
-  "torch>=2",
   "typer>=0.9",
-  "transformers==4.57.3",
   "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
+local-qwen = [
+  "accelerate==1.12.0",
+  "einops>=0.7",
+  "onnxruntime>=1.23",
+  "safetensors>=0.4",
+  "torch>=2.6",
+  "torchaudio>=2.6",
+  "transformers==4.57.3",
+]
+kaggle = ["kaggle==2.2.6", "kagglesdk==0.1.40"]
 dev = [
   "pytest>=8",
+  "httpx>=0.27",
   "ruff>=0.6",
   "black>=24",
 ]
@@ -40,3 +47,15 @@ extend-exclude = ["tts/qwen/vendor"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["cli*", "config*", "core*", "llm*", "storage*", "tts*", "ui*"]
+
+[tool.setuptools.package-data]
+config = ["default.yaml"]
+"ui.web" = ["templates/*.html", "static/*"]
+"tts.qwen.vendor.qwen_tts" = ["**/*.npz"]

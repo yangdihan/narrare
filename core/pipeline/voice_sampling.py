@@ -9,8 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from core.pipeline.qwen_tts import create_qwen_voice_prompt
-from tts.qwen.adapter import QwenTTSAdapter
+from core.pipeline.qwen_tts import VoicePromptCreator, create_qwen_voice_prompt
 
 SUPPORTED_SAMPLE_SUFFIXES = {".m4a", ".mp3", ".wav"}
 
@@ -23,7 +22,8 @@ def create_qwen_voice_sample(
     language: str,
     voice_root: str | Path = "data/voices/qwen",
     voice_inventory_path: str | Path = "data/voices/qwen/voice_profiles.json",
-    adapter: QwenTTSAdapter | None = None,
+    adapter: VoicePromptCreator | None = None,
+    model_metadata: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Persist a reference sample and create its Qwen voice-clone prompt."""
     filename = _validated_filename(original_filename)
@@ -59,6 +59,7 @@ def create_qwen_voice_sample(
         "prompt_path": str(prompt_path),
         "language": language.strip(),
         "transcript": normalized_transcript,
+        **(model_metadata or {}),
     }
     _write_json_atomically(transcript_path, metadata)
     return {
@@ -67,6 +68,7 @@ def create_qwen_voice_sample(
         "transcript_path": str(transcript_path),
         "language": metadata["language"],
         "transcript": normalized_transcript,
+        **(model_metadata or {}),
     }
 
 

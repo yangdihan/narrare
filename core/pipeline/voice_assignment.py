@@ -4,7 +4,11 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from shutil import copyfile
+from tempfile import NamedTemporaryFile
 from typing import Callable
+
+from filelock import FileLock
 
 from core.models.ir import AgenticScriptSegment, ScriptSegment
 from core.models.voice import (
@@ -23,7 +27,7 @@ from core.pipeline.script_artifact_selection import (
 from core.pipeline.script_assembly import COMPLETE_SCRIPT_CHUNK_ID
 from core.pipeline.voice_assets import load_voice_inventory
 from core.validation.script_integrity import normalize_content_text
-from storage.json_store import write_json, write_json_atomic
+from storage.json_store import write_json_atomic
 from storage.workspace import Workspace
 from tts.base import SynthesisRequest, TTSAdapter
 from tts.dummy import DummyTTSAdapter
@@ -243,7 +247,9 @@ def generate_voice_sample(
     adapter: TTSAdapter | None = None,
 ) -> VoiceAssignmentArtifact:
     workspace = Workspace(project_id, root=workspace_root)
-    artifact = build_voice_assignment_artifact(project_id, workspace_root=workspace_root)
+    artifact = build_voice_assignment_artifact(
+        project_id, workspace_root=workspace_root
+    )
     assignment = _assignment_for(artifact, speaker)
     text = assignment.representative_text
     if not text:
@@ -336,26 +342,34 @@ def list_audio_takes(
     if not workspace.audio_takes_dir.exists():
         return {}
     takes_by_segment: dict[str, list[AudioTakeManifest]] = {}
-    for take_dir in sorted(path for path in workspace.audio_takes_dir.iterdir() if path.is_dir()):
-        takes = []
-        for manifest_path in sorted(take_dir.glob("take_*.json")):
-            take_number = _take_number_from_path(manifest_path)
-            if take_number is None:
-                continue
-            if not workspace.audio_take_path(take_dir.name, take_number).exists():
-                continue
-            try:
-                manifest = AudioTakeManifest.model_validate_json(
-                    manifest_path.read_text(encoding="utf-8")
-                )
-            except (OSError, ValueError):
-                continue
-            if manifest.segment_id != take_dir.name:
-                continue
-            takes.append(manifest.model_copy(update={"take_number": take_number}))
+    for take_dir in sorted(
+        path for path in workspace.audio_takes_dir.iterdir() if path.is_dir()
+    ):
+        takes = _list_segment_takes(workspace, take_dir.name)
         if takes:
-            takes_by_segment[take_dir.name] = sorted(takes, key=lambda item: item.take_number)
+            takes_by_segment[take_dir.name] = takes
     return takes_by_segment
+
+
+def _list_segment_takes(
+    workspace: Workspace, segment_id: str
+) -> list[AudioTakeManifest]:
+    takes = []
+    for manifest_path in workspace.audio_take_dir(segment_id).glob("take_*.json"):
+        take_number = _take_number_from_path(manifest_path)
+        if take_number is None:
+            continue
+        if not workspace.audio_take_path(segment_id, take_number).exists():
+            continue
+        try:
+            manifest = AudioTakeManifest.model_validate_json(
+                manifest_path.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            continue
+        if manifest.segment_id == segment_id:
+            takes.append(manifest.model_copy(update={"take_number": take_number}))
+    return sorted(takes, key=lambda item: item.take_number)
 
 
 def selected_audio_take_numbers(
@@ -378,12 +392,38 @@ def select_audio_take(
     if take_number < 1:
         raise RuntimeError("take number must be positive")
     workspace = Workspace(project_id, root=workspace_root)
+    with _take_lock(workspace):
+        return _select_valid_take(workspace, segment_id, take_number)
+
+
+def reject_selected_audio_take(
+    project_id: str,
+    segment_id: str,
+    take_number: int,
+    *,
+    workspace_root: str | Path = "data/interim",
+) -> None:
+    workspace = Workspace(project_id, root=workspace_root)
+    with _take_lock(workspace):
+        _read_audio_take_manifest(workspace, segment_id, take_number)
+        active = _read_audio_take_selections(workspace).selected_take_by_segment
+        if active.get(segment_id, 1) != take_number:
+            raise RuntimeError("the selected take changed")
+        # Zero records an explicit rejection and suppresses the legacy take-one default.
+        _update_selected_take(workspace, segment_id, 0)
+
+
+def _select_valid_take(
+    workspace: Workspace,
+    segment_id: str,
+    take_number: int,
+) -> AudioTakeSelectionArtifact:
     manifest = _read_audio_take_manifest(workspace, segment_id, take_number)
     assignments = _read_assignments(workspace)
     if assignments is None:
         raise RuntimeError("voice assignments artifact not found")
     script = read_production_script(
-        _assigned_script_path(workspace, assignments), project_id
+        _assigned_script_path(workspace, assignments), workspace.project_id
     )
     segment = next(
         (item for item in script.segments if item.segment_id == segment_id),
@@ -405,7 +445,62 @@ def select_audio_take(
         or manifest.voice_profile_id != assignment.voice_profile_id
     ):
         raise RuntimeError("audio take does not match the current script segment")
-    return _select_audio_take_number(workspace, segment_id, take_number)
+    return _update_selected_take(workspace, segment_id, take_number)
+
+
+def current_audio_cast(workspace: Workspace) -> dict[str, tuple[str, str, str | None]]:
+    assignments = _read_assignments(workspace)
+    if assignments is None:
+        return {}
+    script = read_production_script(
+        _assigned_script_path(workspace, assignments), workspace.project_id
+    )
+    voices = {
+        assignment.speaker: assignment.voice_profile_id
+        for assignment in assignments.assignments
+    }
+    return {
+        segment.segment_id: (segment.speaker, segment.text, voices.get(segment.speaker))
+        for segment in script.segments
+        if segment.is_spoken
+    }
+
+
+def plan_audio_takes(
+    workspace: Workspace,
+    *,
+    only_missing: bool = True,
+    segment_ids: set[str] | None = None,
+    index_delivery: bool = False,
+) -> tuple[Path, list[tuple[ScriptSegment, VoiceAssignment]]]:
+    assignments = _read_assignments(workspace)
+    if assignments is None:
+        raise RuntimeError("voice assignments artifact not found")
+    script_path = _assigned_script_path(workspace, assignments)
+    script = read_production_script(script_path, workspace.project_id)
+    by_speaker = {
+        assignment.speaker: assignment for assignment in assignments.assignments
+    }
+    targets = []
+    known = set()
+    for segment in script.segments:
+        if not segment.is_spoken or (
+            segment_ids is not None and segment.segment_id not in segment_ids
+        ):
+            continue
+        known.add(segment.segment_id)
+        assignment = by_speaker.get(segment.speaker)
+        if assignment is None or not assignment.voice_profile_id:
+            raise RuntimeError(
+                f"missing voice assignment for speaker: {segment.speaker}"
+            )
+        if not only_missing or not _audio_take_is_current(
+            workspace, segment, assignment, index_delivery=index_delivery
+        ):
+            targets.append((segment, assignment))
+    if segment_ids is not None and segment_ids - known:
+        raise RuntimeError("requested segments are missing or are formatting")
+    return script_path, targets
 
 
 def run_audio_generation_workflow(
@@ -457,7 +552,6 @@ def run_audio_generation_workflow(
     _emit(progress_callback, project_id, "running", len(targets), 0)
     generated = 0
     errors: list[str] = []
-    selected_take_numbers = _read_audio_take_selections(workspace)
     for segment in targets:
         assignment = assignment_by_speaker[segment.speaker]
         profile = profile_by_id.get(assignment.voice_profile_id or "")
@@ -495,12 +589,8 @@ def run_audio_generation_workflow(
                 errors=errors,
             )
             raise
-        selected_take_numbers.selected_take_by_segment[segment.segment_id] = (
-            manifest.take_number
-        )
+        _select_audio_take_number(workspace, segment.segment_id, manifest.take_number)
         generated += 1
-    if generated:
-        _write_audio_take_selections(workspace, selected_take_numbers)
     _emit(progress_callback, project_id, "complete", len(targets), generated)
     return {
         "project_id": project_id,
@@ -526,6 +616,8 @@ def _audio_take_is_current(
     workspace: Workspace,
     segment: ScriptSegment,
     assignment: VoiceAssignment,
+    *,
+    index_delivery: bool = False,
 ) -> bool:
     take_number = _read_audio_take_selections(workspace).selected_take_by_segment.get(
         segment.segment_id,
@@ -535,6 +627,15 @@ def _audio_take_is_current(
         manifest = _read_audio_take_manifest(workspace, segment.segment_id, take_number)
     except RuntimeError:
         return False
+    if index_delivery or manifest.adapter == "kaggle_index":
+        if (
+            manifest.adapter != "kaggle_index"
+            or manifest.parameters.get("performance_tags", [])
+            != getattr(segment, "performance_tags", [])
+            or manifest.parameters.get("tone_description")
+            != getattr(segment, "tone_description", None)
+        ):
+            return False
     return (
         manifest.segment_id == segment.segment_id
         and manifest.speaker == segment.speaker
@@ -552,36 +653,80 @@ def _synthesize_audio_take(
     script_path: Path,
     adapter: TTSAdapter,
 ) -> AudioTakeManifest:
-    take_number = _next_audio_take_number(workspace, segment.segment_id)
-    output_path = workspace.audio_take_path(segment.segment_id, take_number)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    result = adapter.synthesize(
-        SynthesisRequest(
-            text=segment.text,
-            voice_prompt_path=Path(profile.prompt_path),
-            output_path=output_path,
+    with _take_lock(workspace):
+        take_number = _next_audio_take_number(workspace, segment.segment_id)
+        output_path = workspace.audio_take_path(segment.segment_id, take_number)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        result = adapter.synthesize(
+            SynthesisRequest(
+                text=segment.text,
+                voice_prompt_path=Path(profile.prompt_path),
+                output_path=output_path,
+            )
         )
-    )
-    manifest = AudioTakeManifest(
-        project_id=project_id,
-        segment_id=segment.segment_id,
-        take_number=take_number,
-        speaker=segment.speaker,
-        text=segment.text,
-        voice_profile_id=assignment.voice_profile_id or profile.profile_id,
-        voice_prompt_path=profile.prompt_path,
-        script_artifact_path=str(script_path),
-        adapter=result.adapter,
-        model_path=str(result.model_path) if result.model_path else None,
-        parameters=result.parameters,
-        output_path=str(result.output_path),
-        created_at=datetime.now(timezone.utc),
-    )
-    write_json(
-        workspace.audio_take_manifest_path(segment.segment_id, take_number),
-        manifest,
-    )
+        manifest = AudioTakeManifest(
+            project_id=project_id,
+            segment_id=segment.segment_id,
+            take_number=take_number,
+            speaker=segment.speaker,
+            text=segment.text,
+            voice_profile_id=assignment.voice_profile_id or profile.profile_id,
+            voice_prompt_path=profile.prompt_path,
+            script_artifact_path=str(script_path),
+            adapter=result.adapter,
+            model_path=str(result.model_path) if result.model_path else None,
+            parameters=result.parameters,
+            output_path=str(result.output_path),
+            created_at=datetime.now(timezone.utc),
+        )
+        write_json_atomic(
+            workspace.audio_take_manifest_path(segment.segment_id, take_number),
+            manifest,
+        )
     return manifest
+
+
+def _take_lock(workspace: Workspace) -> FileLock:
+    workspace.audio_dir.mkdir(parents=True, exist_ok=True)
+    return FileLock(workspace.audio_dir / ".take-write.lock")
+
+
+def import_audio_take(
+    workspace: Workspace, manifest: AudioTakeManifest, source: Path, *, select: bool
+) -> AudioTakeManifest:
+    """Commit a verified external clip with a stable result key for replay."""
+    with _take_lock(workspace):
+        result_key = manifest.parameters["remote_result_id"]
+        existing = next(
+            (
+                take
+                for take in _list_segment_takes(workspace, manifest.segment_id)
+                if take.parameters.get("remote_result_id") == result_key
+            ),
+            None,
+        )
+        if existing:
+            return existing
+        number = _next_audio_take_number(workspace, manifest.segment_id)
+        output = workspace.audio_take_path(manifest.segment_id, number)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=output.parent, delete=False) as temp:
+            temporary = Path(temp.name)
+        try:
+            copyfile(source, temporary)
+            temporary.replace(output)
+        finally:
+            temporary.unlink(missing_ok=True)
+        saved = manifest.model_copy(
+            update={"take_number": number, "output_path": str(output)}
+        )
+        write_json_atomic(
+            workspace.audio_take_manifest_path(saved.segment_id, number), saved
+        )
+        # A delayed result can be retained for audit even if the script/casting changed.
+        if select:
+            _update_selected_take(workspace, saved.segment_id, number)
+        return saved
 
 
 def _next_audio_take_number(workspace: Workspace, segment_id: str) -> int:
@@ -661,6 +806,15 @@ def _select_audio_take_number(
     segment_id: str,
     take_number: int,
 ) -> AudioTakeSelectionArtifact:
+    with _take_lock(workspace):
+        return _update_selected_take(workspace, segment_id, take_number)
+
+
+def _update_selected_take(
+    workspace: Workspace,
+    segment_id: str,
+    take_number: int,
+) -> AudioTakeSelectionArtifact:
     artifact = _read_audio_take_selections(workspace)
     artifact.selected_take_by_segment[segment_id] = take_number
     _write_audio_take_selections(workspace, artifact)
@@ -671,7 +825,7 @@ def _write_audio_take_selections(
     workspace: Workspace,
     artifact: AudioTakeSelectionArtifact,
 ) -> None:
-    write_json(
+    write_json_atomic(
         workspace.audio_take_selections_path,
         artifact.model_copy(update={"updated_at": datetime.now(timezone.utc)}),
     )
@@ -803,7 +957,9 @@ def _character_summaries(workspace: Workspace) -> dict[str, str]:
         )
         for name in names:
             if name:
-                summaries.setdefault(name, summary or character.get("canonical_name") or name)
+                summaries.setdefault(
+                    name, summary or character.get("canonical_name") or name
+                )
     return summaries
 
 

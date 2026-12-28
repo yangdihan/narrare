@@ -4,10 +4,11 @@ import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Protocol
 
 from core.models.voice import AudioTakeManifest, VoiceInventoryArtifact, VoiceProfile
 from core.pipeline.voice_assets import load_voice_inventory
-from storage.json_store import write_json
+from storage.json_store import write_json, write_json_atomic
 from tts.base import SynthesisRequest
 from tts.qwen.adapter import QwenTTSAdapter, qwen_status
 from tts.qwen.bootstrap import bootstrap_qwen_assets, missing_qwen_dependencies
@@ -17,6 +18,16 @@ from tts.qwen.paths import (
     QWEN_DEFAULT_MODEL_PATH,
     QWEN_VENDOR_PACKAGE,
 )
+
+
+class VoicePromptCreator(Protocol):
+    def create_voice_prompt(
+        self,
+        *,
+        sample_path: str | Path,
+        transcript: str,
+        output_path: str | Path,
+    ) -> Path: ...
 
 
 def run_qwen_bootstrap_workflow(
@@ -39,7 +50,7 @@ def create_qwen_voice_prompt(
     profile_id: str,
     output_dir: str | Path = "data/voices/qwen/prompts",
     voice_inventory_path: str | Path = "data/voices/qwen/voice_profiles.json",
-    adapter: QwenTTSAdapter | None = None,
+    adapter: VoicePromptCreator | None = None,
     prompt_filename: str | None = None,
 ) -> dict[str, object]:
     output_path = Path(output_dir) / (prompt_filename or f"{_safe_id(profile_id)}.pt")
@@ -178,7 +189,7 @@ def _upsert_voice_profile(
 ) -> VoiceInventoryArtifact:
     path = Path(voice_inventory_path)
     if path.exists():
-        artifact = load_voice_inventory(path)
+        artifact = VoiceInventoryArtifact.model_validate_json(path.read_bytes())
         profiles = [item for item in artifact.profiles if item.profile_id != profile.profile_id]
         artifact = artifact.model_copy(
             update={
@@ -195,7 +206,7 @@ def _upsert_voice_profile(
     artifact = artifact.model_copy(
         update={"profiles": sorted(artifact.profiles, key=lambda item: item.profile_id)}
     )
-    write_json(path, artifact)
+    write_json_atomic(path, artifact)
     return artifact
 
 
