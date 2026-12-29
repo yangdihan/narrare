@@ -783,7 +783,8 @@ li {
   }
 
   .panel {
-    min-height: 520px;
+    min-height: min(520px, 75vh);
+    max-height: min(760px, 80vh);
   }
 
   .concat-range-controls {
@@ -825,4 +826,150 @@ li {
   flex-direction: row;
   align-items: center;
   gap: 0.35rem;
+}
+
+.windowed-list {
+  overflow-anchor: none;
+}
+
+.windowed-row {
+  display: flow-root;
+}
+
+.windowed-status {
+  display: inline-block;
+  padding: 8px 12px;
+  color: var(--muted);
+}
+
+.windowed-row > .segment,
+.windowed-row > .workspace-character,
+.windowed-row > .script-speaker-key-card {
+  margin-bottom: 14px;
+  padding: 13px 15px;
+  border-radius: 9px;
+}
+
+.windowed-row > .segment.passed {
+  border-color: #c9dedb;
+  border-left: 4px solid #528e80;
+  background: #f2f9f7;
+}
+
+.windowed-row > .segment.passed[data-speaker-kind="character"] {
+  border-color: #cbd8ee;
+  border-left-color: #587aae;
+  background: #f3f7ff;
+}
+
+.windowed-row > .segment.passed[data-speaker-kind="unresolved"] {
+  border-color: #ead7a9;
+  border-left-color: #a47424;
+  background: #fff9ea;
+}
+
+.windowed-row > .workspace-character,
+.windowed-row > .script-speaker-key-card {
+  border-color: #d9cce8;
+  border-left: 4px solid #8465a1;
+  background: #faf6fe;
+}
+
+.windowed-row > .workspace-character[data-character-role="main"] {
+  border-color: #c7d5ef;
+  border-left-color: #587aae;
+  background: #f3f7ff;
+}
+
+.windowed-row > .workspace-character[data-character-role="system"] {
+  border-color: #c9dedb;
+  border-left-color: #528e80;
+  background: #f2f9f7;
+}
+
+.windowed-row:nth-child(odd) > :is(.segment.passed, .workspace-character, .script-speaker-key-card) {
+  background-image: linear-gradient(#27375a05, #27375a05);
+}
+
+.workspace-character h3,
+.character-name-input,
+.script-speaker-title {
+  color: #22354a;
+  font-size: 1rem;
+  font-weight: 750;
+}
+
+.character-profile,
+.script-primary-text,
+.windowed-row .script-text-editor {
+  font-family: inherit;
+  font-size: 0.9375rem;
+  line-height: 1.55;
+  color: #202b38;
+}
+
+.character-profile,
+.script-metadata,
+.casting-quote {
+  margin: 5px 0 9px;
+}
+
+.windowed-row .card-secondary,
+.windowed-row .field-line,
+.windowed-row .script-take-status,
+.windowed-row .segment-errors {
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.windowed-row .card-secondary {
+  color: #546473;
+  font-weight: 500;
+}
+
+.casting-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+
+.casting-controls label {
+  min-width: 0;
+}
+
+.casting-controls select {
+  max-width: 100%;
+}
+
+.windowed-row .script-card-actions {
+  justify-content: start;
+  margin-top: 8px;
+}
+
+.script-review-details {
+  margin-bottom: 12px;
+}
+
+.segment-picker {
+  width: min(600px, calc(100vw - 32px));
+}
+
+.segment-picker input[type="search"] {
+  width: 100%;
+}
+
+.segment-picker-results {
+  display: grid;
+  gap: 5px;
+  max-height: min(55vh, 29rem);
+  overflow: auto;
+}
+
+.segment-picker-results button,
+.concat-field > button {
+  text-align: left;
+  white-space: normal;
 }

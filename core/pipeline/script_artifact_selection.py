@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.ir.agentic import ARTIFACT_FILENAME, CHECKPOINT_DIR, read_artifact
+from core.ir.agentic import ARTIFACT_FILENAME, CHECKPOINT_DIR, read_artifact_snapshot
 from core.ir.script_revision import script_artifact_revision
 from core.models.agentic import AgenticArtifact
 from core.models.ir import AgenticScriptSegment, ScriptArtifact, ScriptSegment
@@ -76,6 +76,7 @@ def is_agentic_project(workspace: Workspace) -> bool:
 class ProductionScript:
     segments: list[ScriptSegment]
     agentic: AgenticArtifact | None = None
+    source_text: str | None = None
 
 
 class InvalidAgenticScript(RuntimeError):
@@ -87,7 +88,7 @@ def read_production_script(path: Path, project_id: str) -> ProductionScript:
     if path.name != ARTIFACT_FILENAME:
         return ProductionScript(_read_script_artifact(path).segments)
     try:
-        artifact = read_artifact(path, project_id)
+        artifact, source_text = read_artifact_snapshot(path, project_id)
     except (OSError, ValueError) as exc:
         raise InvalidAgenticScript(f"Invalid Agentic Script: {exc}") from exc
     names = {item.character_id: item.name for item in artifact.characters}
@@ -118,4 +119,4 @@ def read_production_script(path: Path, project_id: str) -> ProductionScript:
                 confidence=0 if segment.kind == "unresolved" else 1,
             )
         )
-    return ProductionScript(segments, artifact)
+    return ProductionScript(segments, artifact, source_text)

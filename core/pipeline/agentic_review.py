@@ -2,17 +2,17 @@
 
 from bisect import bisect_right
 from pathlib import Path
-from threading import Lock
 from typing import Literal
 from uuid import uuid4
 
+from filelock import FileLock
 from pydantic import Field
 
 from core.ir.agentic import (
+    ARTIFACT_LOCK_FILENAME,
     global_revision,
     line_offsets,
-    load_source,
-    read_artifact,
+    read_artifact_snapshot,
     registry_index,
     unit_revision,
     validate_artifact,
@@ -35,7 +35,6 @@ from core.models.source import SourceSpan
 from storage.json_store import write_json_atomic
 
 HUMAN_EDIT = "Human Script edit"
-_EDIT_LOCK = Lock()
 
 
 class HumanEdit(AgenticModel):
@@ -51,11 +50,10 @@ class HumanEdit(AgenticModel):
 
 
 def apply_human_edit(path: Path, project_id: str, edit: HumanEdit) -> None:
-    with _EDIT_LOCK:
-        artifact = read_artifact(path, project_id)
+    with FileLock(path.parent / ARTIFACT_LOCK_FILENAME):
+        artifact, source = read_artifact_snapshot(path, project_id)
         if artifact.global_review.revision != edit.revision:
             raise ValueError("Script changed. Refresh the panel before editing.")
-        source = load_source(path.parent, artifact.source)
         updated = _edit_artifact(artifact, source, edit)
         validate_artifact(updated, source)
         write_json_atomic(path, updated)

@@ -25,6 +25,7 @@ from core.models.agentic import (
 from core.models.source import SourceSpan
 
 ARTIFACT_FILENAME = "agentic_script.json"
+ARTIFACT_LOCK_FILENAME = ".agentic-script.lock"
 SOURCE_FILENAME = "source.txt"
 CHECKPOINT_DIR = "agentic_work"
 _PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
@@ -266,13 +267,19 @@ def validate_integrity(
 
 
 def read_artifact(path: Path, project_id: str) -> AgenticArtifact:
+    artifact, _ = read_artifact_snapshot(path, project_id)
+    return artifact
+
+
+def read_artifact_snapshot(path: Path, project_id: str) -> tuple[AgenticArtifact, str]:
+    """Return the artifact and the exact text used to verify it."""
     artifact = AgenticArtifact.model_validate_json(path.read_bytes())
     validate_project_id(project_id)
     if artifact.project_id != project_id:
         raise ValueError("artifact project ID and project folder differ")
     text = load_source(path.parent, artifact.source)
     validate_artifact(artifact, text)
-    return artifact
+    return artifact, text
 
 
 def validate_artifact(artifact: AgenticArtifact, text: str) -> None:

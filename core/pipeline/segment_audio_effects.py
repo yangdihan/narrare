@@ -24,7 +24,7 @@ _ECHO_TAPS = {
 }
 
 
-def _settings_path(workspace: Workspace, segment_id: str) -> Path:
+def segment_audio_settings_path(workspace: Workspace, segment_id: str) -> Path:
     filename = sha256(segment_id.encode("utf-8")).hexdigest() + ".json"
     return workspace.audio_dir / "segment_effects" / filename
 
@@ -33,7 +33,7 @@ def load_segment_audio_effect(
     workspace: Workspace, segment_id: str
 ) -> SegmentAudioEffect | None:
     try:
-        data = _settings_path(workspace, segment_id).read_bytes()
+        data = segment_audio_settings_path(workspace, segment_id).read_bytes()
     except FileNotFoundError:
         return None
     return SegmentAudioSettings.model_validate_json(data).effect
@@ -42,7 +42,7 @@ def load_segment_audio_effect(
 def save_segment_audio_effect(
     workspace: Workspace, segment_id: str, settings: SegmentAudioSettings
 ) -> None:
-    write_json_atomic(_settings_path(workspace, segment_id), settings)
+    write_json_atomic(segment_audio_settings_path(workspace, segment_id), settings)
 
 
 def apply_segment_audio_effect(

@@ -152,7 +152,7 @@ Audiobook
 
 ---
 
-# Stage 4 on macOS with Kaggle IndexTTS 2.5
+# Stage 4 on macOS with Kaggle IndexTTS or Qwen
 
 Install the local app and the official Kaggle client, then start Narrare from the repository root.
 
@@ -163,20 +163,24 @@ python3 -m venv .venv
 .venv/bin/python -m uvicorn ui.web.app:app --host 127.0.0.1 --port 8000
 ```
 
-Open [Narrare](http://127.0.0.1:8000) and select a project. **Kaggle IndexTTS 2.5** is the default for speech generation. Assign voices with an original reference recording and review the emotion tags and tone in **Scripts → Edit speaker and emotion**. IndexTTS receives the tags and tone as its emotion direction. Use **generate all** or **generate take** and review the private upload confirmation. Kaggle receives the original reference recordings for IndexTTS. Review the returned WAVs under **Scripts** and assemble in **Concat**.
+Open [Narrare](http://127.0.0.1:8000), select a project, and expand **Kaggle connection and jobs**. Review and synchronize the private voice library, then provision the engine you intend to use. Narrare reuses both resources across projects. **Kaggle IndexTTS 2.5** uses the original reference recording and the emotion tags and tone from **Scripts → Edit speaker and emotion**. **Kaggle Qwen** uses the existing PT prompt. Use **generate all** or **generate take**, review the private job confirmation, and review the returned WAVs in **Scripts** before using **Concat**.
 
-The WebApp displays the Kaggle state, accepted batches, and downloaded takes. A batch can finish remotely after the Mac disconnects once Kaggle has accepted it. Reopen the project online to resume polling and download the audio automatically. Batches still waiting for local submission are submitted after reconnection. Existing Qwen voice prompt creation and validation remain available.
+The Web App displays the bound model and voice library versions, batch progress, and GPU timings when available. Kaggle can finish an accepted batch while the Mac is offline. Reopen the project to recover its results and continue, or pause after the current batch from the Kaggle panel.
 
 The terminal can prepare the same Stage 4 jobs and run Stage 5:
 
 ```sh
-.venv/bin/python -m cli.kaggle --project-id my_novel generate --engine index --batch-size 40
+.venv/bin/python -m cli.kaggle library
+.venv/bin/python -m cli.kaggle sync-library --approve-sha256 APPROVAL_SHA256
+.venv/bin/python -m cli.kaggle provision-model index
+.venv/bin/python -m cli.kaggle models --remote
+.venv/bin/python -m cli.kaggle --project-id my_novel generate --engine index --batch-size 40 --gpu-workers 2
 .venv/bin/python -m cli.kaggle --project-id my_novel run JOB_ID --authorize-upload --wait
 .venv/bin/python -m cli.kaggle --project-id my_novel poll JOB_ID
 .venv/bin/python -m cli.main audio-assemble --project-id my_novel --inter-script-pause-seconds 0.5 --target-active-rms-dbfs -20
 ```
 
-See the [Kaggle operating guide](docs/kaggle-qwen.md) for authentication, voice validation, private resource management, and job recovery. Use the `local-qwen` install extra on machines that run Qwen locally.
+Use the `local-qwen` install extra on machines that run Qwen locally. See the [Kaggle operating guide](docs/kaggle-qwen.md) and [GPU benchmark and recovery results](docs/kaggle-optimization.md).
 
 ## Stage 4 owner-reference voice benchmark
 
@@ -282,6 +286,8 @@ To move a reviewed Script from macOS to Windows, copy `agentic_script.json` and 
 Open Narrare at `http://127.0.0.1:8000`, enter `my_novel` in **Project ID**, and open **Characters** or **Scripts**. Import Windows-local `.pt` prompts with `.\.venv\Scripts\python.exe -m cli.main voice-import --prompt-source-dir "C:\path\to\prompts"` or create them in **Sampling**. Assign and save each observed character-age voice in **Characters**. Use the usual **generate all**, individual take selection, and **Concat** controls. The published Script opens directly without a raw source selection.
 
 The [Agentic Script contract](docs/agentic-script.md) covers format, review, recovery, and evaluation. The API route below retains its existing artifact format and workflow. Use a distinct project ID for each route.
+
+The [WebApp scalability report](docs/webapp-scalability.md) describes large-project navigation, cache behavior, benchmarks, and owner acceptance steps.
 
 # Running The Current Pipeline
 

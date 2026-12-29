@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Narrare Pipeline</title>
-    <link rel="stylesheet" href="/static/styles.css?v=concat-settings-pauses-1" />
+    <link rel="stylesheet" href="/static/styles.css?v=workspace-window-1" />
   </head>
   <body>
     <header>
@@ -37,6 +37,7 @@
             generate all
           </button>
           <button id="play-all-button" type="button">play all</button>
+          <audio id="preview-audio-player" aria-label="Audio preview" controls preload="none" hidden></audio>
           <audio id="global-audio-player" controls preload="none" hidden></audio>
         </div>
         <progress
@@ -56,8 +57,10 @@
           <button id="kaggle-refresh" type="button">refresh jobs and voices</button>
           <button id="kaggle-bootstrap" type="button">test GPU setup</button>
           <label>Segments per run <input id="kaggle-batch-size" type="number" min="1" max="100" value="40" /></label>
+          <label>GPU workers <select id="kaggle-gpu-workers"><option value="2">Up to 2</option><option value="1">1</option></select></label>
         </div>
         <p id="kaggle-status" class="status" aria-live="polite"></p>
+        <div id="kaggle-resources"></div>
         <div id="kaggle-jobs"></div>
         <div id="kaggle-voices"></div>
       </details>
@@ -69,7 +72,7 @@
               Left Panel
               <select id="left-view-select" class="view-select"></select>
             </label>
-            <span id="left-status" class="status"></span>
+            <span id="left-status" class="status" aria-live="polite"></span>
           </div>
           <div id="left-panel" class="panel-content"></div>
         </article>
@@ -80,13 +83,14 @@
               Right Panel
               <select id="right-view-select" class="view-select"></select>
             </label>
-            <span id="right-status" class="status"></span>
+            <span id="right-status" class="status" aria-live="polite"></span>
           </div>
           <div id="right-panel" class="panel-content"></div>
         </article>
       </section>
     </main>
 
-    <script src="/static/app.js?v=agentic-roles-4"></script>
+    <script src="/static/windowed-list.js"></script>
+    <script src="/static/app.js?v=workspace-window-1"></script>
   </body>
 </html>

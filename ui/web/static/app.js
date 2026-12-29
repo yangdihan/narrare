@@ -8,6 +8,13 @@ const VIEW_OPTIONS = [
 
 const DEFAULT_PROJECT_ID = "bicentennial_man";
 const PROJECT_STORAGE_KEY = "narrare.projectId";
+const WORKSPACE_BATCH_SIZE = 24;
+const panelRequests = new Map();
+const panelCollections = new Map();
+const panelScroll = new Map();
+let sourceRequest;
+const openedScriptProjects = new Set();
+const sharedReads = new Map();
 
 function storedProjectId() {
   try {
@@ -32,6 +39,8 @@ const state = {
   currentJobId: "",
   currentJobOwner: "",
   currentJobPath: "",
+  jobCompleted: 0,
+  importedSegments: new Set(),
   ttsBackend: "kaggle-index",
   pollingJob: false,
   pollTimer: null,
@@ -42,6 +51,8 @@ const state = {
     right: "scripts",
   },
   voiceAssignments: {},
+  castingDrafts: new Map(),
+  characterNameDrafts: new Map(),
   characterEdits: {
     additions: [],
     updates: {},
@@ -55,6 +66,7 @@ const state = {
     updates: {},
     inserts: [],
   },
+  scriptSearch: { left: "", right: "" },
   scriptSpeakerFilters: {
     left: "",
     right: "",
@@ -87,6 +99,42 @@ async function api(path, options = {}) {
     throw new Error(payload.detail || response.statusText);
   }
   return response.json();
+}
+
+function sharedRead(url, signal) {
+  let entry = sharedReads.get(url);
+  if (!entry || entry.controller.signal.aborted) {
+    const controller = new AbortController();
+    const signalWithDeadline = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+    const promise = api(url, { signal: signalWithDeadline }).finally(() => {
+      if (sharedReads.get(url)?.promise === promise) sharedReads.delete(url);
+    });
+    entry = { controller, promise, subscribers: 0 };
+    sharedReads.set(url, entry);
+  }
+  entry.subscribers++;
+  return new Promise((resolve, reject) => {
+    const done = () => {
+      signal?.removeEventListener("abort", abort);
+      entry.subscribers--;
+      if (!entry.subscribers && sharedReads.get(url) === entry) entry.controller.abort();
+    };
+    const abort = () => {
+      done();
+      reject(signal.reason);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    entry.promise.then((value) => {
+      if (signal?.aborted) return;
+      done();
+      resolve(value);
+    }, (error) => {
+      if (signal?.aborted) return;
+      done();
+      reject(error);
+    });
+    if (signal?.aborted) abort();
+  });
 }
 
 function populateViewSelects() {
@@ -126,7 +174,17 @@ async function loadSources() {
 
 async function loadSource(path) {
   if (!path) return;
-  const data = await api(`/api/source?path=${encodeURIComponent(path)}`);
+  sourceRequest?.abort();
+  const controller = new AbortController();
+  sourceRequest = controller;
+  let data;
+  try {
+    data = await api(`/api/source?summary=true&path=${encodeURIComponent(path)}`, { signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    throw error;
+  }
+  if (sourceRequest !== controller || controller.signal.aborted) return;
   state.sourcePath = data.path;
   state.projectId = el("project-id").value.trim() || state.projectId || DEFAULT_PROJECT_ID;
   clearCharacterEdits();
@@ -202,6 +260,8 @@ function startPolling(job, ownerPanel) {
     ? kagglePath(job.project_id) + "/jobs/" + job.job_id
     : "/api/jobs/" + job.job_id;
   state.currentJobOwner = ownerPanel;
+  state.jobCompleted = job.completed_segments || 0;
+  state.importedSegments = new Set();
   syncGlobalAudioButtons();
   renderJobStatus(job);
   state.pollTimer = setInterval(() => {
@@ -211,12 +271,15 @@ function startPolling(job, ownerPanel) {
 
 async function resumeActiveTtsJob() {
   if (!state.projectId || state.currentJobId) return;
+  const projectId = state.projectId;
   const payload = await api(
-    `/api/projects/${encodeURIComponent(state.projectId)}/audio/jobs/active`
+    `/api/projects/${encodeURIComponent(projectId)}/audio/jobs/active`
   );
+  if (state.projectId !== projectId || state.currentJobId) return;
   if (!payload.job) {
-    const remote = await api(kagglePath() + "/jobs");
-    payload.job = remote.jobs.find((job) => job.authorized && !job.terminal);
+    const remote = await api(kagglePath(projectId) + "/jobs");
+    if (state.projectId !== projectId || state.currentJobId) return;
+    payload.job = remote.jobs.find((job) => job.authorized && !job.terminal && job.status !== "paused");
   }
   if (!payload.job) return;
   const ownerPanel = ["left", "right"].find(
@@ -244,9 +307,28 @@ async function pollJob() {
     const job = await api(path);
     if (path !== state.currentJobPath) return;
     renderJobStatus(job);
-    if (job.terminal || job.status === "complete" || job.status === "failed") {
+    const terminal = job.terminal || ["complete", "failed", "paused"].includes(job.status);
+    const completed = job.completed_segments || 0;
+    if (job.remote && completed !== state.jobCompleted) {
+      const imported = Object.entries(job.segment_states || {})
+        .filter(([id, status]) => status === "completed" && !state.importedSegments.has(id))
+        .map(([id]) => id);
+      for (const id of imported) state.importedSegments.add(id);
+      updateVisibleScriptTakes({ segmentIds: imported.length ? new Set(imported) : undefined });
+    } else if (job.phase === "tts" && (completed !== state.jobCompleted || terminal)) {
+      updateVisibleScriptTakes({
+        segmentIds: job.total_segments === 1 && job.current_segment_id
+          ? new Set([job.current_segment_id]) : undefined,
+      });
+    }
+    state.jobCompleted = completed;
+    if (terminal) {
       stopPolling();
-      await refreshPanels();
+      if (job.phase === "assembly") {
+        await refreshViews("concat");
+      } else if (!job.remote && job.phase !== "tts") {
+        await refreshPanels();
+      }
       if (job.remote && el("kaggle-controls").open) await refreshKaggleControls();
     }
   } finally {
@@ -306,7 +388,7 @@ function syncGlobalAudioButtons() {
 
 async function startGlobalAudioGeneration() {
   if (!state.projectId || state.currentJobId) return;
-  if (hasCharacterCurationEdits()) {
+  if (hasCharacterCurationEdits() || state.castingDrafts.get(state.projectId)?.size) {
     setStatus(
       "global-status",
       "Apply or discard pending character edits before generating audio.",
@@ -341,6 +423,7 @@ async function startGlobalAudioGeneration() {
 }
 
 async function startGlobalPlayback() {
+  releasePreviewAudio();
   if (state.playbackQueue.length) {
     stopGlobalPlayback("playback stopped");
     return;
@@ -408,26 +491,135 @@ async function refreshPanels() {
   await Promise.all([renderPanel("left"), renderPanel("right")]);
 }
 
-async function renderPanel(panel) {
+function refreshViews(...views) {
+  return Promise.all(
+    ["left", "right"].filter((panel) => views.includes(state.panelViews[panel]))
+      .map((panel) => renderPanel(panel))
+  );
+}
+
+async function updateVisibleScriptTakes({ segmentIds, speakers } = {}) {
+  const projectId = state.projectId;
+  const lists = [...panelCollections.entries()].filter(([panel, list]) =>
+    state.panelViews[panel] === "scripts" && list.projectId === projectId
+  ).map(([, list]) => list);
+  const relevant = (item) => (!segmentIds || segmentIds.has(item.segment_id))
+    && (!speakers || speakers.has(item.speaker));
+  const ids = [...new Set(lists.flatMap((list) => [...list.pages.values()].flat()
+    .filter(relevant).map((item) => item.segment_id)))];
+  try {
+    for (let offset = 0; offset < ids.length; offset += 80) {
+      const params = new URLSearchParams();
+      for (const id of ids.slice(offset, offset + 80)) params.append("segment_id", id);
+      const url = `/api/projects/${encodeURIComponent(projectId)}/audio/take-state?${params}`;
+      const result = await sharedRead(url);
+      if (state.projectId !== projectId) return;
+      const byPosition = new Map(result.segments.map((item) => [item.position, item]));
+      for (const list of lists) {
+        if (list.controller.signal.aborted || list.reviewRevision !== result.review_revision) continue;
+        list.updateItems((item) => {
+          const fresh = byPosition.get(item.position);
+          if (!fresh || fresh.segment_id !== item.segment_id) return item;
+          const fields = ["audio_effect", "audio_takes", "stale_audio_take_count", "take_rejected", "synthesis_status"];
+          if (fields.every((field) => JSON.stringify(item[field]) === JSON.stringify(fresh[field]))) return item;
+          return { ...item, ...Object.fromEntries(fields.map((field) => [field, fresh[field]])) };
+        });
+      }
+    }
+  } catch (error) {
+    if (state.projectId === projectId) setStatus("global-status", error.message, true);
+  }
+}
+
+function scriptCollectionURL(projectId, options = {}) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(options)) {
+    if (value !== undefined && value !== "") params.set(key, value);
+  }
+  return `/api/projects/${encodeURIComponent(projectId)}/script-segments?${params}`;
+}
+
+function readScriptCollection(projectId, options, signal, drafts) {
+  if (drafts?.length && (options.speaker || options.q)) {
+    return api(`/api/projects/${encodeURIComponent(projectId)}/script-segments/query`, {
+      method: "POST",
+      signal,
+      body: JSON.stringify({ ...options, speaker: options.speaker || null, drafts }),
+    });
+  }
+  return sharedRead(scriptCollectionURL(projectId, options), signal);
+}
+
+async function renderPanel(panel, { resetScroll = false } = {}) {
   const viewType = state.panelViews[panel];
+  const projectId = state.projectId || "project";
   const target = el(`${panel}-panel`);
-  const scrollTop = target.scrollTop;
-  const scrollLeft = target.scrollLeft;
-  setStatus(`${panel}-status`, "loading...");
+  const previous = panelRequests.get(panel);
+  previous?.controller.abort();
+  const controller = new AbortController();
+  const request = { controller };
+  panelRequests.set(panel, request);
+  const previousKey = target.dataset.scrollKey;
+  const viewKey = JSON.stringify([
+    panel, projectId, viewType,
+    viewType === "scripts" ? state.scriptSearch[panel] : "",
+    viewType === "scripts" ? state.scriptSpeakerFilters[panel] : "",
+  ]);
+  const previousList = panelCollections.get(panel);
+  if (previousKey && previousList) {
+    if (panelScroll.size >= 40) panelScroll.delete(panelScroll.keys().next().value);
+    panelScroll.set(previousKey, {
+      top: target.scrollTop, left: target.scrollLeft, anchor: previousList.scrollAnchor(),
+    });
+  }
+  const sameView = target.dataset.projectId === projectId && target.dataset.view === viewType;
+  const scroll = resetScroll
+    ? { top: 0, left: 0 }
+    : panelScroll.get(viewKey) || { top: sameView ? target.scrollTop : 0, left: 0 };
+  previousList?.disconnect();
+  panelCollections.delete(panel);
+  const loading = viewType === "scripts"
+    ? openedScriptProjects.has(projectId) ? "Loading visible scripts…" : "Validating script and building index…"
+    : viewType === "characters" ? "Loading casting…" : "Loading project data…";
+  setStatus(`${panel}-status`, loading);
+  if (!sameView) target.replaceChildren();
   const params = new URLSearchParams();
   if (state.sourcePath) params.set("source_path", state.sourcePath);
-  const url = `/api/projects/${encodeURIComponent(state.projectId || "project")}/views/${viewType}?${params}`;
+  if (["characters", "concat"].includes(viewType)) params.set("compact", "true");
+  const url = `/api/projects/${encodeURIComponent(projectId)}/views/${viewType}?${params}`;
 
+  const isCurrent = () => panelRequests.get(panel) === request
+    && (state.projectId || "project") === projectId;
   try {
-    const payload = await api(url);
+    const payload = viewType === "scripts"
+      ? await readScriptCollection(projectId, {
+        context: true, limit: WORKSPACE_BATCH_SIZE,
+        speaker: state.scriptSpeakerFilters[panel], q: state.scriptSearch[panel],
+      }, controller.signal, Object.values(state.scriptSpeakerEdits.updates))
+      : await sharedRead(url, controller.signal);
+    if (!isCurrent()) return;
+    const searchFocused = document.activeElement?.matches('input[type="search"]')
+      && target.contains(document.activeElement);
     target.replaceChildren(renderView(payload, panel));
-    target.scrollTop = scrollTop;
-    target.scrollLeft = scrollLeft;
+    if (searchFocused) target.querySelector('input[type="search"]')?.focus({ preventScroll: true });
+    if (viewType === "scripts" && payload.available) openedScriptProjects.add(projectId);
+    target.dataset.projectId = projectId;
+    target.dataset.view = viewType;
+    target.dataset.scrollKey = viewKey;
+    const list = panelCollections.get(panel);
+    target.scrollTop = scroll.anchor ? 0 : scroll.top;
+    target.scrollLeft = scroll.left;
+    list?.connect(target);
+    list?.restoreAnchor(scroll.anchor);
     setStatus(`${panel}-status`, payload.available ? "" : "empty", !payload.available);
   } catch (error) {
-    target.replaceChildren(emptyState(error.message));
-    target.scrollTop = scrollTop;
-    target.scrollLeft = scrollLeft;
+    if (!isCurrent() || controller.signal.aborted) return;
+    const message = emptyState(error.message);
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", () => renderPanel(panel));
+    target.replaceChildren(message, retry);
     setStatus(`${panel}-status`, "error", true);
   }
 }
@@ -861,6 +1053,7 @@ function hasCharacterEdits() {
 }
 
 function clearCharacterEdits() {
+  state.characterNameDrafts.clear();
   state.characterEdits = {
     additions: [],
     updates: {},
@@ -944,7 +1137,7 @@ function openAgenticReview(payload, segment, characters, operation, following) {
         }),
       });
       dialog.close();
-      await refreshPanels();
+      await refreshViews("scripts", "characters");
     } catch (error) {
       status.textContent = error.message;
     } finally {
@@ -973,147 +1166,266 @@ function narrativeRoleLabel(character) {
   return {main: "主角", supporting: "配角", minor: "路人"}[character.narrative_role] || "未分类";
 }
 
-function renderAgenticCasting(payload) {
-  const fragment = document.createDocumentFragment();
+function previewAudioButton(label, audioURL) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.disabled = !audioURL();
+  button.addEventListener("click", () => {
+    const source = audioURL();
+    if (!source) return;
+    if (state.playbackQueue.length) stopGlobalPlayback();
+    const player = el("preview-audio-player");
+    if (player.dataset.source !== source) {
+      player.src = source;
+      player.dataset.source = source;
+    } else {
+      player.currentTime = 0;
+    }
+    player.hidden = false;
+    player.play().catch((error) => setStatus("global-status", error.message, true));
+  });
+  return button;
+}
+
+function releasePreviewAudio() {
+  const player = el("preview-audio-player");
+  if (!player.dataset.source) return;
+  player.pause();
+  player.removeAttribute("src");
+  player.load();
+  delete player.dataset.source;
+  player.hidden = true;
+}
+
+function characterCollection(panel, records, render) {
+  const list = new WindowedList({
+    count: records.length,
+    estimate: 245,
+    pageSize: WORKSPACE_BATCH_SIZE,
+    read: (offset) => records.slice(offset, offset + WORKSPACE_BATCH_SIZE),
+    render,
+  });
+  list.seed(0, records.slice(0, WORKSPACE_BATCH_SIZE));
+  panelCollections.set(panel, list);
+  return list.node;
+}
+
+function renderAgenticCasting(payload, panel) {
   const form = document.createElement("form");
-  const changes = new Map();
-  const characters = new Map(payload.characters.map((item) => [item.character_id, item]));
-  for (const assignment of payload.assignments) {
-    const card = cardNode("voice-card");
-    const heading = document.createElement("h3");
-    const character = characters.get(assignment.character_id);
-    heading.textContent = assignment.age_stage
-      ? `${assignment.display_name} · ${assignment.age_stage} · ${assignment.character_id}`
-      : assignment.display_name;
-    card.append(heading);
-    if (character) {
-      card.append(sectionBlock("角色定位", narrativeRoleLabel(character)));
-      card.append(sectionBlock("Profile", character.profile));
-      if (character.casting_suggestion) {
-        card.append(sectionBlock("Casting suggestion", character.casting_suggestion));
-      }
-    }
-    const quote = document.createElement("pre");
-    quote.className = "representative-line";
-    quote.textContent = assignment.representative_text;
-    const label = document.createElement("label");
-    label.textContent = "Voice ";
-    const previous = assignment.voice_profile_id || "";
-    const select = voiceProfileSelect(payload.voice_profiles, previous);
-    if (previous && !payload.voice_profiles.some((profile) => profile.profile_id === previous)) {
-      select.appendChild(new Option(`Unavailable: ${previous}`, previous, true, true));
-    }
-    select.setAttribute("aria-label", `Voice for ${heading.textContent}`);
-    const original = document.createElement("audio");
-    original.controls = true;
-    original.preload = "none";
-    original.className = "voice-audio";
-    updateOriginalVoiceAudio(original, payload.voice_profiles, select.value);
-    select.addEventListener("change", () => {
-      changes.set(assignment.speaker, select.value);
-      updateOriginalVoiceAudio(original, payload.voice_profiles, select.value);
-    });
-    label.append(select);
-    const controls = document.createElement("div");
-    controls.className = "voice-controls";
-    controls.append(label, audioBlock("Original sample", original));
-    card.append(quote, controls);
-    form.append(card);
-  }
-  const footer = document.createElement("div");
-  footer.className = "voice-assignment-footer";
+  const projectId = payload.project_id;
+  const changes = state.castingDrafts.get(projectId) || new Map();
+  state.castingDrafts.set(projectId, changes);
+  const profiles = new Map(payload.voice_profiles.map((item) => [item.profile_id, item]));
+  const confirmed = new Map();
+  const toolbar = document.createElement("div");
+  toolbar.className = "edit-toolbar";
   const save = document.createElement("button");
   save.type = "submit";
   save.className = "primary";
   save.textContent = "Save voice assignments";
+  save.disabled = !changes.size;
   const status = document.createElement("span");
   status.className = "status";
   status.setAttribute("role", "status");
-  if (!payload.voice_profiles.length) status.textContent = "Import voice assets to start casting.";
+  if (changes.size) status.textContent = `${changes.size} unsaved voice assignments`;
+  else if (!profiles.size) status.textContent = "Import voice assets to start casting.";
   if (payload.missing_voice_profile_ids.length) {
     status.textContent = `Missing voices: ${payload.missing_voice_profile_ids.join(", ")}`;
   }
+  let saving = false;
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!changes.size) return;
+    if (!changes.size || saving) return;
     const assignments = Object.fromEntries(changes);
-    save.disabled = true;
+    saving = save.disabled = true;
     status.classList.remove("error");
     try {
-      await api(`/api/projects/${encodeURIComponent(payload.project_id)}/voice-assignments`, {
+      const result = await api(`/api/projects/${encodeURIComponent(projectId)}/voice-assignments?compact=true`, {
         method: "POST",
         body: JSON.stringify({ assignments }),
       });
+      for (const row of result.assignments) confirmed.set(row.speaker, row.voice_profile_id);
+      for (const entries of collection.pages.values()) {
+        for (const { assignment } of entries) {
+          if (assignment && confirmed.has(assignment.speaker)) {
+            assignment.voice_profile_id = confirmed.get(assignment.speaker);
+          }
+        }
+      }
       for (const [key, value] of Object.entries(assignments)) {
         if (changes.get(key) === value) changes.delete(key);
       }
       status.textContent = "Saved";
-      for (const panel of ["left", "right"]) {
-        if (state.panelViews[panel] === "scripts") await renderPanel(panel);
+      if (state.projectId === projectId) {
+        updateVisibleScriptTakes({ speakers: new Set(Object.keys(assignments)) });
       }
     } catch (error) {
       status.textContent = error.message;
       status.classList.add("error");
     } finally {
-      save.disabled = false;
+      saving = false;
+      save.disabled = !changes.size;
     }
   });
-  footer.append(save, status);
-  form.append(footer);
-  fragment.append(form);
-  const uncast = payload.characters.filter((character) => (
-    !payload.assignments.some((assignment) => assignment.character_id === character.character_id)
-  ));
-  for (const character of uncast) {
-    fragment.append(sectionBlock(`${character.name} · ${narrativeRoleLabel(character)} · ${character.character_id}`, character.profile));
+  toolbar.append(save, status);
+  form.append(toolbar, metaBar(`${payload.character_count} characters · ${payload.casting_count} casting entries`));
+  if (payload.unresolved_count) form.append(unresolvedCastingDetails(payload));
+  const collection = new WindowedList({
+    count: payload.count,
+    reload: () => renderPanel(panel),
+    estimate: 245,
+    pageSize: WORKSPACE_BATCH_SIZE,
+    read: async (offset, signal) => {
+      const url = `/api/projects/${encodeURIComponent(projectId)}/views/characters?compact=true&context=false&offset=${offset}&limit=${WORKSPACE_BATCH_SIZE}`;
+      const page = await sharedRead(url, signal);
+      if (page.review_revision !== payload.review_revision || page.count !== payload.count) {
+        throw new StaleCollection("Casting changed. Reload this panel to continue.");
+      }
+      for (const { assignment } of page.entries) {
+        if (assignment && confirmed.has(assignment.speaker)) {
+          assignment.voice_profile_id = confirmed.get(assignment.speaker);
+        }
+      }
+      return page.entries;
+    },
+    render: ({ assignment, character }) => {
+      const update = (value) => {
+        if (value === (assignment.voice_profile_id || "")) changes.delete(assignment.speaker);
+        else changes.set(assignment.speaker, value);
+        save.disabled = saving || !changes.size;
+        if (!saving) status.textContent = changes.size ? `${changes.size} unsaved voice assignments` : "";
+      };
+      return agenticCastingCard(assignment, character, payload.voice_profiles, profiles, changes, update);
+    },
+  });
+  collection.seed(0, payload.entries);
+  panelCollections.set(panel, collection);
+  form.append(collection.node);
+  return form;
+}
+
+function unresolvedCastingDetails(payload) {
+  const details = document.createElement("details");
+  details.className = "script-review-details";
+  const summary = document.createElement("summary");
+  summary.textContent = `Unresolved speakers (${payload.unresolved_count})`;
+  const items = document.createElement("div");
+  const next = document.createElement("button");
+  next.type = "button";
+  next.textContent = "Load unresolved scripts";
+  let offset = 0;
+  next.addEventListener("click", async () => {
+    next.disabled = true;
+    try {
+      const result = await sharedRead(scriptCollectionURL(payload.project_id, {
+        context: true, speaker_kind: "unresolved", offset, limit: 8,
+      }));
+      if (!details.isConnected) return;
+      items.replaceChildren(...result.segments.map((segment) => {
+        const card = sectionBlock(`Script ${segment.position + 1}`, segment.text);
+        card.append(agenticReviewButton("Assign speaker", () =>
+          openAgenticReview(result, segment, result.artifact.characters, "assign")
+        ));
+        return card;
+      }));
+      offset += result.segments.length;
+      next.textContent = offset < result.count ? "Next unresolved scripts" : "Back to first unresolved scripts";
+      if (offset >= result.count) offset = 0;
+    } catch (error) {
+      next.textContent = `Retry — ${error.message}`;
+    } finally {
+      next.disabled = false;
+    }
+  });
+  details.addEventListener("toggle", () => {
+    if (details.open && !items.hasChildNodes() && !next.disabled) next.click();
+  });
+  details.append(summary, items, next);
+  return details;
+}
+
+function agenticCastingCard(assignment, character, voiceProfiles, profiles, changes, update) {
+  const card = cardNode("voice-card workspace-character");
+  card.dataset.characterRole = character?.narrative_role || "system";
+  const heading = document.createElement("h3");
+  heading.textContent = assignment?.display_name || character?.name || assignment?.speaker;
+  const metadata = document.createElement("p");
+  metadata.className = "card-secondary";
+  metadata.textContent = [
+    character ? narrativeRoleLabel(character) : "", assignment?.age_stage, character?.character_id,
+  ].filter(Boolean).join(" · ");
+  card.append(heading);
+  if (metadata.textContent) card.append(metadata);
+  if (character) {
+    const profile = document.createElement("p");
+    profile.className = "character-profile";
+    profile.textContent = character.profile;
+    card.append(profile);
   }
-  return fragment;
+  if (assignment) {
+    const label = document.createElement("label");
+    label.textContent = "Voice";
+    const selected = changes.get(assignment.speaker) ?? assignment.voice_profile_id ?? "";
+    const select = voiceProfileSelect(voiceProfiles, selected);
+    if (selected && !profiles.has(selected)) {
+      select.append(new Option(`Unavailable: ${selected}`, selected, true, true));
+    }
+    select.setAttribute("aria-label", `Voice for ${heading.textContent}`);
+    const audioURL = () => profiles.get(select.value)?.sample_url;
+    const play = previewAudioButton("Play original sample", audioURL);
+    select.addEventListener("change", () => {
+      update(select.value);
+      play.disabled = !audioURL();
+    });
+    label.append(select);
+    const controls = document.createElement("div");
+    controls.className = "casting-controls";
+    controls.append(label, play);
+    card.append(controls);
+    if (assignment.representative_text) {
+      const quote = document.createElement("p");
+      quote.className = "casting-quote card-secondary";
+      quote.textContent = assignment.representative_text;
+      card.append(quote);
+    }
+  }
+  if (character?.casting_suggestion) {
+    card.append(fieldLine("Casting suggestion", character.casting_suggestion));
+  }
+  return card;
 }
 
 function renderCharacters(payload, panel) {
-  if (payload.agentic) return renderAgenticCasting(payload);
+  if (payload.agentic) return renderAgenticCasting(payload, panel);
   const fragment = document.createDocumentFragment();
   const characters = curatedCharacters(payload.characters || []);
+  const original = new Map((payload.characters || []).map((item) => [item.character_id, item]));
   const assignments = new Map(
     (payload.assignments || []).map((assignment) => [assignment.speaker, assignment])
   );
-  fragment.appendChild(characterCurationToolbar(payload, panel));
-  fragment.appendChild(metaBar(`${characters.length} characters`));
-  fragment.appendChild(characterReviewSummary(payload.review || {}));
+  fragment.append(characterCurationToolbar(payload, panel));
+  fragment.append(metaBar(`${characters.length} characters`));
+  fragment.append(characterReviewSummary(payload.review || {}));
 
-  for (const speaker of ["narrator", "unknown_speaker"]) {
-    const assignment = assignments.get(speaker);
-    if (assignment || speaker === "narrator") {
-      fragment.appendChild(systemVoiceCard(payload, speaker, assignment));
-    }
-  }
-
-  const scriptSpeakerKeys = uniqueSpeakerKeys(payload.script_speaker_keys || []);
-  if (scriptSpeakerKeys.length) {
-    fragment.appendChild(scriptSpeakerKeySummary(scriptSpeakerKeys));
-  }
-
-  for (const character of characters) {
-    const original = (payload.characters || []).find(
-      (item) => item.character_id === character.character_id
-    );
-    fragment.appendChild(
-      characterCurationCard(
-        payload,
-        character,
-        original,
-        assignments.get(character.canonical_name),
-        panel
-      )
-    );
-  }
+  const systemSpeakers = ["narrator", "unknown_speaker"];
   const curatedNames = new Set(characters.map((character) => character.canonical_name));
-  for (const speaker of scriptSpeakerKeys) {
-    if (["narrator", "unknown_speaker"].includes(speaker) || curatedNames.has(speaker)) {
-      continue;
-    }
-    fragment.appendChild(scriptSpeakerKeyCard(payload, speaker, characters));
-  }
+  const extraKeys = uniqueSpeakerKeys(payload.script_speaker_keys || []).filter((speaker) =>
+    !systemSpeakers.includes(speaker) && !curatedNames.has(speaker)
+  );
+  const rows = [
+    ...systemSpeakers.filter((speaker) => assignments.has(speaker) || speaker === "narrator")
+      .map((speaker) => ({ system: speaker })),
+    ...characters.map((character) => ({ character })),
+    ...extraKeys.map((speaker) => ({ speaker })),
+  ];
+  fragment.append(characterCollection(panel, rows, ({ system, character, speaker }) => {
+    if (system) return systemVoiceCard(payload, system, assignments.get(system));
+    if (speaker) return scriptSpeakerKeyCard(payload, speaker, characters);
+    return characterCurationCard(
+      payload, character, original.get(character.character_id), assignments.get(character.canonical_name), panel
+    );
+  }));
   return fragment;
 }
 
@@ -1170,7 +1482,7 @@ function scriptSpeakerKeyCard(payload, speaker, characters) {
       source_speaker: speaker,
       target_character_id: select.value,
     });
-    refreshPanels();
+    refreshViews("characters");
   });
   card.append(title, detail, label, merge);
   return card;
@@ -1235,7 +1547,7 @@ function characterCurationToolbar(payload, panel) {
   discard.disabled = !hasCharacterCurationEdits();
   discard.addEventListener("click", () => {
     clearCharacterEdits();
-    refreshPanels();
+    refreshViews("characters");
   });
   toolbar.append(add, save, discard, status);
   return toolbar;
@@ -1259,7 +1571,7 @@ async function saveCharacterCuration(payload) {
     body: JSON.stringify(characterCurationSavePayload()),
   });
   clearCharacterEdits();
-  await refreshPanels();
+  await refreshViews("characters", "scripts");
 }
 
 function characterReviewSummary(review) {
@@ -1275,7 +1587,11 @@ function characterReviewSummary(review) {
       card.appendChild(fieldLine("Potential alias conflicts", conflicts.map((item) => item.alias).join(", ")));
     }
     if (unknown.length) {
-      card.appendChild(fieldLine("Unknown speaker script segments", unknown.join(", ")));
+      const count = review.unknown_script_segment_count || unknown.length;
+      const description = count > unknown.length
+        ? `${unknown.join(", ")} · ${count.toLocaleString()} total. Filter Scripts by unknown speaker to review.`
+        : unknown.join(", ");
+      card.appendChild(fieldLine("Unknown speaker script segments", description));
     }
     fragment.appendChild(card);
   }
@@ -1283,13 +1599,15 @@ function characterReviewSummary(review) {
 }
 
 function characterCurationCard(payload, character, original, assignment, panel) {
-  const card = cardNode("character-card");
+  const card = cardNode("character-card workspace-character");
   const header = document.createElement("div");
   header.className = "card-header";
   const name = document.createElement("input");
   name.type = "text";
   name.className = "character-name-input";
-  name.value = character.canonical_name;
+  const draftKey = `${payload.project_id}:${character.character_id}`;
+  name.value = state.characterNameDrafts.get(draftKey) ?? character.canonical_name;
+  name.addEventListener("input", () => state.characterNameDrafts.set(draftKey, name.value));
   name.setAttribute("aria-label", `Character name for ${character.canonical_name}`);
   const actions = document.createElement("div");
   actions.className = "card-actions";
@@ -1327,13 +1645,19 @@ function characterCurationCard(payload, character, original, assignment, panel) 
         state.characterEdits.scriptSpeakerMerges = state.characterEdits.scriptSpeakerMerges.filter(
           (merge) => merge.target_character_id !== character.character_id
         );
-        refreshPanels();
+        refreshViews("characters");
       }
     });
     actions.append(merge, remove);
   }
   header.append(name, actions);
   card.appendChild(header);
+  if (character.persona_summary) {
+    const profile = document.createElement("p");
+    profile.className = "character-profile";
+    profile.textContent = character.persona_summary;
+    card.append(profile);
+  }
   card.appendChild(fieldLine("Stable aliases", (character.stable_aliases || []).join(", ") || "none"));
   if (assignment?.representative_text) {
     const quote = document.createElement("pre");
@@ -1392,16 +1716,11 @@ function characterVoiceControl(payload, character, assignment, panel) {
     stageCharacterVoice(character.character_id, select.value, assignment?.voice_profile_id || "");
   });
   label.appendChild(select);
-  const original = document.createElement("audio");
-  original.controls = true;
-  original.preload = "none";
-  original.className = "voice-audio";
-  updateOriginalVoiceAudio(original, payload.voice_profiles || [], select.value);
-  const preview = document.createElement("audio");
-  preview.controls = true;
-  preview.preload = "none";
-  preview.className = "voice-audio";
-  if (assignment?.sample_url) preview.src = assignment.sample_url;
+  const original = previewAudioButton("Play original sample", () =>
+    payload.voice_profiles.find((profile) => profile.profile_id === select.value)?.sample_url
+  );
+  let sampleURL = assignment?.sample_url;
+  const preview = previewAudioButton("Play generated sample", () => sampleURL);
   const sample = document.createElement("button");
   sample.type = "button";
   sample.textContent = "generate sample";
@@ -1413,13 +1732,14 @@ function characterVoiceControl(payload, character, assignment, panel) {
         method: "POST",
         body: JSON.stringify({ speaker: character.canonical_name, voice_profile_id: select.value }),
       });
-      preview.src = `${result.sample_url}?t=${Date.now()}`;
-      preview.load();
+      sampleURL = `${result.sample_url}?t=${Date.now()}`;
+      if (assignment) assignment.sample_url = sampleURL;
+      preview.disabled = false;
     } catch (error) {
       setStatus("global-status", error.message, true);
     }
   });
-  controls.append(label, audioBlock("Original sample", original), sample, audioBlock("Generated sample", preview));
+  controls.append(label, original, sample, preview);
   return controls;
 }
 
@@ -1435,19 +1755,14 @@ function systemVoiceCard(payload, speaker, assignment) {
     const baseline = assignment?.voice_profile_id || "";
     if (select.value === baseline) delete state.characterEdits.systemVoiceAssignments[speaker];
     else state.characterEdits.systemVoiceAssignments[speaker] = select.value;
-    refreshPanels();
+    refreshViews("characters");
   });
   label.appendChild(select);
-  const original = document.createElement("audio");
-  original.controls = true;
-  original.preload = "none";
-  original.className = "voice-audio";
-  updateOriginalVoiceAudio(original, payload.voice_profiles || [], select.value);
-  const preview = document.createElement("audio");
-  preview.controls = true;
-  preview.preload = "none";
-  preview.className = "voice-audio";
-  if (assignment?.sample_url) preview.src = assignment.sample_url;
+  const original = previewAudioButton("Play original sample", () =>
+    payload.voice_profiles.find((profile) => profile.profile_id === select.value)?.sample_url
+  );
+  let sampleURL = assignment?.sample_url;
+  const preview = previewAudioButton("Play generated sample", () => sampleURL);
   const sample = document.createElement("button");
   sample.type = "button";
   sample.textContent = "generate sample";
@@ -1459,8 +1774,9 @@ function systemVoiceCard(payload, speaker, assignment) {
         method: "POST",
         body: JSON.stringify({ speaker, voice_profile_id: select.value }),
       });
-      preview.src = `${result.sample_url}?t=${Date.now()}`;
-      preview.load();
+      sampleURL = `${result.sample_url}?t=${Date.now()}`;
+      if (assignment) assignment.sample_url = sampleURL;
+      preview.disabled = false;
     } catch (error) {
       setStatus("global-status", error.message, true);
     }
@@ -1472,7 +1788,7 @@ function systemVoiceCard(payload, speaker, assignment) {
     quote.textContent = assignment.representative_text;
     card.append(fieldLine("Representative line", ""), quote);
   }
-  card.append(audioBlock("Original sample", original), sample, audioBlock("Generated sample", preview));
+  card.append(original, sample, preview);
   return card;
 }
 
@@ -1495,7 +1811,7 @@ function currentCharacterVoice(character, assignment) {
 function stageCharacterVoice(characterId, profileId, baseline) {
   if (profileId === baseline) delete state.characterEdits.voiceProfileByCharacterId[characterId];
   else state.characterEdits.voiceProfileByCharacterId[characterId] = profileId;
-  refreshPanels();
+  refreshViews("characters");
 }
 
 function openCharacterAdditionDialog() {
@@ -1531,7 +1847,7 @@ function openCharacterAdditionDialog() {
       voice_variant_notes: csvValues(voiceNotes.input.value),
     });
     dialog.close();
-    refreshPanels();
+    refreshViews("characters");
   });
   actions.append(cancel, add);
   dialog.append(title, name.label, aliases.label, persona.label, speakingStyle.label, age.label, voiceNotes.label, actions);
@@ -1601,7 +1917,7 @@ function stageCharacterUpdate(original, update) {
   } else {
     state.characterEdits.updates[original.character_id] = update;
   }
-  refreshPanels();
+  refreshViews("characters");
 }
 
 function sameCharacterCuration(character, update) {
@@ -1641,7 +1957,7 @@ function openCurationMergeDialog(characters, sourceCharacter) {
     source_character_id: sourceCharacter.character_id,
     target_character_id: target,
   });
-  refreshPanels();
+  refreshViews("characters");
 }
 
 function hasCharacterCurationEdits() {
@@ -1660,22 +1976,22 @@ function renderConcat(payload, panel) {
   const fragment = document.createDocumentFragment();
   const segments = payload.segments || [];
   const files = payload.background_music_files || [];
-  if (!segments.length) return emptyState("No script segments are available to assemble.");
+  if (!payload.segment_count) return emptyState("No script segments are available to assemble.");
 
-  loadConcatSettings(payload, segments);
-  const validation = validateConcatRanges(segments, files);
-  fragment.appendChild(concatActions(payload, panel, validation));
-  fragment.appendChild(
-    metaBar(`${segments.length} scripts · ${files.length} background music files`)
-  );
-
-  const explanation = cardNode("concat-help");
-  const explanationTitle = document.createElement("h3");
-  explanationTitle.textContent = "Background music ranges";
-  const explanationText = document.createElement("p");
-  explanationText.textContent = "Each range is inclusive: its music loops beneath the selected start and end scripts, including pauses between them. Music fades in over about 10 seconds from its start script, then fades out over about 10 seconds from its end script. Ranges may have gaps, but they cannot overlap.";
-  explanation.append(explanationTitle, explanationText);
-  fragment.appendChild(explanation);
+  loadConcatSettings(payload);
+  for (const segment of segments) state.concat.references.set(segment.segment_id, segment);
+  const references = state.concat.references;
+  const validation = document.createElement("p");
+  validation.className = "status error concat-validation";
+  const actions = concatActions(payload, panel);
+  const concatButton = actions.querySelector("button.primary");
+  const validate = () => {
+    validation.textContent = validateConcatRanges(references, files);
+    validation.hidden = !validation.textContent;
+    concatButton.disabled = Boolean(validation.textContent) || Boolean(state.currentJobId);
+  };
+  validate();
+  fragment.append(actions, metaBar(`${payload.segment_count.toLocaleString()} scripts · ${files.length} background music files`));
 
   const pauseLabel = document.createElement("label");
   pauseLabel.className = "concat-field";
@@ -1688,73 +2004,65 @@ function renderConcat(payload, panel) {
   pauseInput.value = String(state.concat.interScriptPauseSeconds);
   pauseInput.addEventListener("change", () => {
     state.concat.interScriptPauseSeconds = Number(pauseInput.value);
-    refreshPanels();
+    validate();
   });
-  pauseLabel.appendChild(pauseInput);
-  fragment.appendChild(pauseLabel);
-
-  fragment.appendChild(concatBalanceControl());
-  fragment.appendChild(concatCustomPauses(segments));
+  pauseLabel.append(pauseInput);
+  fragment.append(pauseLabel, concatBalanceControl(), concatCustomPauses(payload, validate));
 
   const musicSection = document.createElement("section");
   musicSection.className = "concat-ranges";
   const heading = document.createElement("h3");
   heading.textContent = "Looped background music";
+  const explanation = document.createElement("p");
+  explanation.className = "muted";
+  explanation.textContent = "Each range includes both selected scripts and the pauses between them, with a fade at each end. Ranges may have gaps.";
   const rangeList = document.createElement("div");
   rangeList.className = "concat-range-list";
-  for (const [index, musicRange] of state.concat.backgroundMusicRanges.entries()) {
-    rangeList.appendChild(concatRangeEditor(index, musicRange, segments, files));
-  }
   const addRange = document.createElement("button");
   addRange.type = "button";
   addRange.textContent = "add music range";
   addRange.disabled = !files.length;
+  const empty = document.createElement("p");
+  empty.className = "muted";
+  const redrawRanges = () => {
+    rangeList.replaceChildren(...state.concat.backgroundMusicRanges.map(
+      (range, index) => concatRangeEditor(index, range, payload, files, validate, redrawRanges)
+    ));
+    empty.hidden = Boolean(state.concat.backgroundMusicRanges.length);
+    empty.textContent = files.length
+      ? "No background music selected."
+      : "Add an audio file to data/raw/bgm to use background music.";
+    validate();
+  };
   addRange.addEventListener("click", () => {
     state.concat.backgroundMusicRanges.push({
       music_file: files[0].name,
       start_segment_id: segments[0].segment_id,
       end_segment_id: segments[0].segment_id,
     });
-    refreshPanels();
+    redrawRanges();
   });
-  const empty = document.createElement("p");
-  empty.className = "muted";
-  if (!files.length) {
-    empty.textContent = "Add WAV, FLAC, M4A, MP3, or OGG music files to data/raw/bgm, then refresh this panel.";
-  } else if (!state.concat.backgroundMusicRanges.length) {
-    empty.textContent = "No background music selected. The audiobook will contain narration and pauses only.";
-  }
-  musicSection.append(heading, rangeList, addRange, empty);
-  fragment.appendChild(musicSection);
-
-  if (validation) {
-    const error = document.createElement("p");
-    error.className = "status error concat-validation";
-    error.textContent = validation;
-    fragment.appendChild(error);
-  }
+  redrawRanges();
+  musicSection.append(heading, explanation, rangeList, addRange, empty);
+  fragment.append(musicSection, validation);
 
   if (payload.final_audiobook_url) {
     const finalCard = cardNode("concat-final-audio");
     const finalTitle = document.createElement("h3");
     finalTitle.textContent = "Latest final audiobook";
-    const player = document.createElement("audio");
-    player.controls = true;
-    player.preload = "none";
-    player.src = payload.final_audiobook_url;
-    finalCard.append(finalTitle, player);
-    fragment.appendChild(finalCard);
+    finalCard.append(finalTitle, previewAudioButton("Play final audiobook", () => payload.final_audiobook_url));
+    fragment.append(finalCard);
   }
   return fragment;
 }
 
-function concatActions(payload, panel, validation) {
+function concatActions(payload, panel) {
   const actions = panelActions(panel);
   const button = document.createElement("button");
   button.type = "button";
   button.className = "primary";
   button.textContent = "concat audiobook";
-  button.disabled = Boolean(validation) || Boolean(state.currentJobId);
+  button.disabled = Boolean(state.currentJobId);
   button.addEventListener("click", async () => {
     state.projectId = el("project-id").value.trim();
     if (!state.projectId) return;
@@ -1782,38 +2090,25 @@ function concatActions(payload, panel, validation) {
   return actions.wrapper;
 }
 
-function loadConcatSettings(payload, segments) {
+function loadConcatSettings(payload) {
   if (state.concat.loadedProjectId === payload.project_id) return;
   const saved = payload.saved_settings || {};
-  const segmentIdAt = (index) => segments[index]?.segment_id || "";
-  const currentSegmentIds = new Set(segments.map((segment) => segment.segment_id));
   state.concat = {
     loadedProjectId: payload.project_id,
+    references: new Map(),
     interScriptPauseSeconds: Number.isFinite(Number(saved.inter_script_pause_seconds))
       ? Number(saved.inter_script_pause_seconds)
       : Number(payload.default_inter_script_pause_seconds || 0.5),
     narrationMusicBalance: Number.isFinite(Number(saved.narration_music_balance))
       ? Number(saved.narration_music_balance)
       : Number(payload.default_narration_music_balance ?? 50),
-    backgroundMusicRanges: (saved.background_music_ranges || [])
-      .map((range) => ({
-        music_file: range.music_file,
-        start_segment_id: currentSegmentIds.has(range.start_segment_id)
-          ? range.start_segment_id
-          : segmentIdAt(range.start_script_index),
-        end_segment_id: currentSegmentIds.has(range.end_segment_id)
-          ? range.end_segment_id
-          : segmentIdAt(range.end_script_index),
-      }))
-      .filter((range) => range.start_segment_id && range.end_segment_id),
-    scriptPauseOverrides: (saved.script_pause_overrides || [])
-      .map((pause) => ({
-        after_segment_id: currentSegmentIds.has(pause.after_segment_id)
-          ? pause.after_segment_id
-          : segmentIdAt(pause.after_script_index),
-        pause_seconds: Number(pause.pause_seconds),
-      }))
-      .filter((pause) => pause.after_segment_id),
+    backgroundMusicRanges: (saved.background_music_ranges || []).map((range) => ({
+      music_file: range.music_file, start_segment_id: range.start_segment_id,
+      end_segment_id: range.end_segment_id,
+    })),
+    scriptPauseOverrides: (saved.script_pause_overrides || []).map((pause) => ({
+      after_segment_id: pause.after_segment_id, pause_seconds: Number(pause.pause_seconds),
+    })),
   };
 }
 
@@ -1845,7 +2140,6 @@ function concatBalanceControl() {
     state.concat.narrationMusicBalance = Number(input.value);
     updateDescription();
   });
-  input.addEventListener("change", () => refreshPanels());
   updateDescription();
   control.append(endpoints, input);
   section.append(heading, description, control);
@@ -1860,7 +2154,7 @@ function concatBalanceDescription(balance) {
   return "Music is prominent; use with care for dialogue-heavy sections.";
 }
 
-function concatCustomPauses(segments) {
+function concatCustomPauses(payload, validate) {
   const section = document.createElement("section");
   section.className = "concat-pauses";
   const heading = document.createElement("h3");
@@ -1870,35 +2164,35 @@ function concatCustomPauses(segments) {
   description.textContent = "Each custom pause replaces the default after one script. A pause after the final script creates a music-only outro when its BGM range includes that script.";
   const list = document.createElement("div");
   list.className = "concat-pause-list";
-  for (const [index, pause] of state.concat.scriptPauseOverrides.entries()) {
-    list.appendChild(concatPauseEditor(index, pause, segments));
-  }
+  const redraw = () => {
+    list.replaceChildren(...state.concat.scriptPauseOverrides.map(
+      (pause, index) => concatPauseEditor(index, pause, payload, validate, redraw)
+    ));
+    validate();
+  };
   const add = document.createElement("button");
   add.type = "button";
   add.textContent = "add custom pause";
-  add.disabled = segments.length < 2;
+  add.disabled = payload.segment_count < 2;
   add.addEventListener("click", () => {
     state.concat.scriptPauseOverrides.push({
-      after_segment_id: segments[0].segment_id,
+      after_segment_id: payload.segments[0].segment_id,
       pause_seconds: Number(state.concat.interScriptPauseSeconds),
     });
-    refreshPanels();
+    redraw();
   });
+  redraw();
   section.append(heading, description, list, add);
   return section;
 }
 
-function concatPauseEditor(index, pause, segments) {
+function concatPauseEditor(index, pause, payload, validate, redraw) {
   const row = document.createElement("div");
   row.className = "concat-pause";
-  const afterLabel = document.createElement("label");
-  afterLabel.textContent = "After script";
-  const afterSelect = document.createElement("select");
-  appendOptions(afterSelect, segments, pause.after_segment_id, segmentOption);
-  afterSelect.addEventListener("change", () => {
-    updateConcatPause(index, { after_segment_id: afterSelect.value });
+  const afterLabel = concatSegmentPicker(payload.project_id, "After script", pause.after_segment_id, (id) => {
+    pause.after_segment_id = id;
+    validate();
   });
-  afterLabel.appendChild(afterSelect);
   const durationLabel = document.createElement("label");
   durationLabel.textContent = "Pause (seconds)";
   const duration = document.createElement("input");
@@ -1908,7 +2202,8 @@ function concatPauseEditor(index, pause, segments) {
   duration.step = "0.1";
   duration.value = String(pause.pause_seconds);
   duration.addEventListener("change", () => {
-    updateConcatPause(index, { pause_seconds: Number(duration.value) });
+    pause.pause_seconds = Number(duration.value);
+    validate();
   });
   durationLabel.appendChild(duration);
   const remove = document.createElement("button");
@@ -1916,13 +2211,13 @@ function concatPauseEditor(index, pause, segments) {
   remove.textContent = "remove";
   remove.addEventListener("click", () => {
     state.concat.scriptPauseOverrides.splice(index, 1);
-    refreshPanels();
+    redraw();
   });
   row.append(afterLabel, durationLabel, remove);
   return row;
 }
 
-function concatRangeEditor(index, musicRange, segments, files) {
+function concatRangeEditor(index, musicRange, payload, files, validate, redraw) {
   const card = cardNode("concat-range");
   const title = document.createElement("h4");
   title.textContent = `Range ${index + 1}`;
@@ -1937,34 +2232,26 @@ function concatRangeEditor(index, musicRange, segments, files) {
     label: file.name,
   }));
   musicSelect.addEventListener("change", () => {
-    updateConcatRange(index, { music_file: musicSelect.value });
+    musicRange.music_file = musicSelect.value;
+    validate();
   });
   musicLabel.appendChild(musicSelect);
 
-  const startLabel = document.createElement("label");
-  startLabel.textContent = "Start script";
-  const startSelect = document.createElement("select");
-  appendOptions(startSelect, segments, musicRange.start_segment_id, segmentOption);
-  startSelect.addEventListener("change", () => {
-    updateConcatRange(index, { start_segment_id: startSelect.value });
+  const startLabel = concatSegmentPicker(payload.project_id, "Start script", musicRange.start_segment_id, (id) => {
+    musicRange.start_segment_id = id;
+    validate();
   });
-  startLabel.appendChild(startSelect);
-
-  const endLabel = document.createElement("label");
-  endLabel.textContent = "End script";
-  const endSelect = document.createElement("select");
-  appendOptions(endSelect, segments, musicRange.end_segment_id, segmentOption);
-  endSelect.addEventListener("change", () => {
-    updateConcatRange(index, { end_segment_id: endSelect.value });
+  const endLabel = concatSegmentPicker(payload.project_id, "End script", musicRange.end_segment_id, (id) => {
+    musicRange.end_segment_id = id;
+    validate();
   });
-  endLabel.appendChild(endSelect);
 
   const remove = document.createElement("button");
   remove.type = "button";
   remove.textContent = "remove";
   remove.addEventListener("click", () => {
     state.concat.backgroundMusicRanges.splice(index, 1);
-    refreshPanels();
+    redraw();
   });
   controls.append(musicLabel, startLabel, endLabel, remove);
   card.append(title, controls);
@@ -1982,33 +2269,109 @@ function appendOptions(select, values, selectedValue, optionBuilder) {
   }
 }
 
-function segmentOption(segment) {
-  const preview = segment.text_preview ? ` · ${segment.text_preview}` : "";
-  return {
-    value: segment.segment_id,
-    label: `${segment.segment_id} · ${segment.speaker}${preview}`,
-  };
+function concatSegmentPicker(projectId, label, initialId, update) {
+  const wrapper = document.createElement("div");
+  wrapper.className = "concat-field";
+  const title = document.createElement("span");
+  title.textContent = label;
+  const open = document.createElement("button");
+  open.type = "button";
+  const describe = (segment) => segment
+    ? `#${segment.position + 1} · ${segment.speaker} · ${segment.text_preview}`
+    : "Choose script";
+  open.textContent = describe(state.concat.references.get(initialId));
+  open.setAttribute("aria-label", label);
+  open.addEventListener("click", () => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "modal-dialog segment-picker";
+    const heading = document.createElement("h3");
+    heading.textContent = label;
+    const search = document.createElement("input");
+    search.type = "search";
+    search.placeholder = "Text, speaker, segment ID, or #position";
+    search.setAttribute("aria-label", "Find a script");
+    const status = document.createElement("p");
+    status.className = "status";
+    status.setAttribute("role", "status");
+    const results = document.createElement("div");
+    results.className = "segment-picker-results";
+    const controls = document.createElement("div");
+    controls.className = "dialog-actions";
+    const previous = document.createElement("button");
+    previous.type = "button";
+    previous.textContent = "Previous";
+    const next = document.createElement("button");
+    next.type = "button";
+    next.textContent = "Next";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "Cancel";
+    close.addEventListener("click", () => dialog.close());
+    controls.append(previous, next, close);
+    let offset = 0;
+    let timer;
+    let controller;
+    const load = async () => {
+      controller?.abort();
+      const request = new AbortController();
+      controller = request;
+      status.textContent = "Loading scripts…";
+      previous.disabled = next.disabled = true;
+      const question = search.value.trim();
+      const position = /^#([1-9][0-9]*)$/.exec(question);
+      try {
+        const result = await api(scriptCollectionURL(projectId, {
+          references: true, q: position ? "" : question,
+          from_position: position ? Number(position[1]) - 1 : undefined, offset, limit: 12,
+        }), { signal: request.signal });
+        if (request.signal.aborted) return;
+        results.replaceChildren(...result.segments.map((segment) => {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = describe(segment);
+          button.addEventListener("click", () => {
+            if (state.projectId !== projectId) return;
+            state.concat.references.set(segment.segment_id, segment);
+            open.textContent = describe(segment);
+            update(segment.segment_id);
+            dialog.close();
+          });
+          return button;
+        }));
+        status.textContent = result.segments.length
+          ? `${result.offset + 1}–${result.offset + result.segments.length} of ${result.count}`
+          : "No matching scripts.";
+        previous.disabled = offset === 0;
+        next.disabled = result.offset + result.segments.length >= result.count;
+      } catch (error) {
+        if (!request.signal.aborted) status.textContent = error.message;
+      }
+    };
+    previous.addEventListener("click", () => { offset -= 12; load(); });
+    next.addEventListener("click", () => { offset += 12; load(); });
+    search.addEventListener("input", () => {
+      controller?.abort();
+      clearTimeout(timer);
+      offset = 0;
+      timer = setTimeout(load, 200);
+    });
+    dialog.addEventListener("close", () => {
+      controller?.abort();
+      clearTimeout(timer);
+      dialog.remove();
+    });
+    dialog.append(heading, search, status, results, controls);
+    document.body.append(dialog);
+    dialog.showModal();
+    load();
+  });
+  wrapper.append(title, open);
+  return wrapper;
 }
 
-function updateConcatRange(index, update) {
-  state.concat.backgroundMusicRanges[index] = {
-    ...state.concat.backgroundMusicRanges[index],
-    ...update,
-  };
-  refreshPanels();
-}
-
-function updateConcatPause(index, update) {
-  state.concat.scriptPauseOverrides[index] = {
-    ...state.concat.scriptPauseOverrides[index],
-    ...update,
-  };
-  refreshPanels();
-}
-
-function validateConcatRanges(segments, files) {
+function validateConcatRanges(references, files) {
   const fileNames = new Set(files.map((file) => file.name));
-  const positions = new Map(segments.map((segment, index) => [segment.segment_id, index]));
+  const positions = new Map([...references].map(([id, segment]) => [id, segment.position]));
   const ranges = [];
   for (const musicRange of state.concat.backgroundMusicRanges) {
     if (!fileNames.has(musicRange.music_file)) return `Music file not found: ${musicRange.music_file}`;
@@ -2052,125 +2415,190 @@ function validateConcatRanges(segments, files) {
 function renderScripts(payload, panel) {
   const fragment = document.createDocumentFragment();
   const report = payload.validation_report;
-  const speakerFilter = state.scriptSpeakerFilters[panel] || "";
-  const segments = payload.segments.filter((segment) => {
-    if (!speakerFilter) return true;
-    const chunkId = segment.chunk_id || payload.selected_chunk_id || payload.chunk_id;
-    return scriptCurrentSpeaker(segment, chunkId) === speakerFilter;
-  });
   const status = report?.exact_reconstruction_success ? "validation passed" : "validation pending/failed";
-  fragment.appendChild(scriptEditToolbar(payload, panel));
-  fragment.appendChild(metaBar(`${payload.script_source} · ${payload.segments.length} segments · ${status}`));
-  if (payload.agentic) {
-    if (payload.review_uncertainties.length) {
-      const details = document.createElement("details");
-      const summary = document.createElement("summary");
-      summary.textContent = `${payload.review_uncertainties.length} review uncertainties`;
-      details.append(summary);
-      for (const issue of payload.review_uncertainties) {
-        details.append(sectionBlock(`Source line ${issue.line} · ${issue.finding}`, issue.details));
-      }
-      fragment.append(details);
-    }
-    const nextSpoken = new Map();
-    let following;
-    for (const segment of [...payload.segments].reverse()) {
-      if (!segment.text.trim()) continue;
-      nextSpoken.set(segment.segment_id, following);
-      following = segment.speaker_kind === "formatting" ? undefined : segment;
-    }
-    for (const segment of segments) {
-      const block = cardNode("segment passed");
-      const label = document.createElement("strong");
-      label.textContent = [
-        segment.display_name, segment.age_stage, segment.character_id,
-        ...segment.performance_tags,
-      ].filter(Boolean).join(" · ");
-      const text = document.createElement("pre");
-      text.className = "text-block";
-      text.textContent = segment.text;
-      block.append(label, text);
-      for (const note of segment.review_notes) block.append(sectionBlock("Review note", note));
-      if (segment.speaker_kind !== "formatting") {
-        const characters = payload.artifact.characters;
-        if (segment.tone_description) block.append(sectionBlock("Tone", segment.tone_description));
-        const next = nextSpoken.get(segment.segment_id);
-        block.append(
-          agenticReviewButton("Edit speaker and emotion", () => openAgenticReview(payload, segment, characters, "assign")),
-          agenticReviewButton("Split", () => openAgenticReview(payload, segment, characters, "split"))
-        );
-        if (next) block.append(agenticReviewButton("Merge with next", () =>
-          openAgenticReview(payload, segment, characters, "merge", next)
-        ));
-        block.append(generateTakeButton(payload, segment, panel), scriptAudioTakeControls(payload, segment));
-      }
-      fragment.append(block);
-    }
+  fragment.append(scriptEditToolbar(payload, panel));
+  const count = payload.count === payload.segment_count
+    ? `${payload.count.toLocaleString()} segments`
+    : `${payload.count.toLocaleString()} of ${payload.segment_count.toLocaleString()} segments`;
+  fragment.append(metaBar(`${payload.script_source} · ${count} · ${status}`));
+  if (payload.review_uncertainty_count) fragment.append(scriptReviewDetails(payload));
+  if (!payload.count) {
+    fragment.append(emptyState("No scripts match the current filters."));
     return fragment;
   }
-  appendStagedScriptInserts(
-    fragment,
-    payload,
-    null,
-    payload.segments?.[0]?.chunk_id || payload.selected_chunk_id || payload.chunk_id
-  );
-  for (const segment of segments) {
-    const chunkId = segment.chunk_id || payload.selected_chunk_id || payload.chunk_id;
-    const editKey = scriptSpeakerEditKey(segment.segment_id, chunkId);
-    const edit = state.scriptSpeakerEdits.updates[editKey];
-    const currentSpeaker = edit?.speaker || segment.speaker;
-    const currentText = edit?.text ?? segment.text;
-    const block = cardNode(`segment ${segment.validation_status}`);
-    const header = document.createElement("div");
-    header.className = "script-card-header";
-    const chunkLabel = segment.chunk_id ? `${segment.chunk_id} · ` : "";
-    const label = document.createElement("span");
-    label.className = "speaker speaker-label";
-    label.textContent = `${chunkLabel}${segment.segment_id}`;
-    const select = speakerSelect(scriptEditableSpeakers(payload), currentSpeaker);
-    select.addEventListener("change", () => {
-      stageScriptContentEdit(
-        segment,
-        select.value,
-        text.value,
-        chunkId,
-        editKey
-      );
-    });
+  if (!payload.agentic) {
+    appendStagedScriptInserts(fragment, payload, null, payload.first_chunk_id || payload.selected_chunk_id);
+  }
+
+  const speaker = state.scriptSpeakerFilters[panel];
+  const q = state.scriptSearch[panel];
+  const drafts = Object.values(state.scriptSpeakerEdits.updates);
+  const list = new WindowedList({
+    count: payload.count,
+    reload: () => renderPanel(panel),
+    estimate: 235,
+    pageSize: WORKSPACE_BATCH_SIZE,
+    read: async (offset, signal) => {
+      const result = await readScriptCollection(payload.project_id, {
+        offset, limit: WORKSPACE_BATCH_SIZE, speaker, q,
+      }, signal, drafts);
+      if (result.review_revision !== payload.review_revision || result.count !== payload.count) {
+        throw new StaleCollection("Script changed. Reload this panel to continue.");
+      }
+      return result.segments;
+    },
+    render: (segment) => payload.agentic
+      ? agenticScriptCard(payload, segment, panel) : legacyScriptCard(payload, segment, panel),
+  });
+  list.projectId = payload.project_id;
+  list.reviewRevision = payload.review_revision ?? null;
+  list.seed(0, payload.segments);
+  panelCollections.set(panel, list);
+  fragment.append(list.node);
+  return fragment;
+}
+
+function scriptReviewDetails(payload) {
+  const details = document.createElement("details");
+  details.className = "script-review-details";
+  const summary = document.createElement("summary");
+  summary.textContent = `${payload.review_uncertainty_count} review uncertainties`;
+  const items = document.createElement("div");
+  const more = document.createElement("button");
+  more.type = "button";
+  more.textContent = "Load review issues";
+  let offset = 0;
+  more.addEventListener("click", async () => {
+    more.disabled = true;
+    try {
+      const result = await api(`/api/projects/${encodeURIComponent(payload.project_id)}/script-review?offset=${offset}&limit=10`);
+      items.replaceChildren(...result.items.map((issue) =>
+        sectionBlock(`Source line ${issue.line} · ${issue.finding}`, issue.details)
+      ));
+      offset += result.items.length;
+      more.textContent = offset < result.count ? "Next review issues" : "Back to first review issues";
+      if (offset >= result.count) offset = 0;
+    } catch (error) {
+      more.textContent = `Retry — ${error.message}`;
+    } finally {
+      more.disabled = false;
+    }
+  });
+  details.addEventListener("toggle", () => {
+    if (details.open && !items.hasChildNodes() && !more.disabled) more.click();
+  });
+  details.append(summary, items, more);
+  return details;
+}
+
+function agenticScriptCard(payload, segment, panel) {
+  const block = cardNode("segment passed");
+  block.dataset.speakerKind = segment.speaker_kind;
+  block.dataset.segmentId = segment.segment_id;
+  const label = document.createElement("strong");
+  label.className = "script-speaker-title";
+  label.textContent = [segment.display_name, segment.age_stage].filter(Boolean).join(" · ");
+  const metadata = document.createElement("p");
+  metadata.className = "card-secondary script-metadata";
+  metadata.textContent = [segment.character_id, ...segment.performance_tags].filter(Boolean).join(" · ");
+  const text = document.createElement("pre");
+  text.className = "text-block script-primary-text";
+  text.textContent = segment.text;
+  block.append(label, text);
+  if (metadata.textContent) block.append(metadata);
+  for (const note of segment.review_notes) block.append(fieldLine("Review note", note));
+  if (segment.speaker_kind !== "formatting") {
+    const characters = payload.artifact.characters;
+    if (segment.tone_description) block.append(fieldLine("Tone", segment.tone_description));
     const actions = document.createElement("div");
     actions.className = "script-card-actions";
-    const generateTake = generateTakeButton(payload, segment, panel);
-    const text = document.createElement("textarea");
-    text.className = "script-text-editor";
-    text.value = currentText;
-    text.setAttribute("aria-label", `Script text for ${segment.segment_id}`);
-    text.addEventListener("input", () => {
-      stageScriptContentEdit(
-        segment,
-        select.value,
-        text.value,
-        chunkId,
-        editKey
-      );
-    });
-    const insertButton = document.createElement("button");
-    insertButton.type = "button";
-    insertButton.textContent = "insert below";
-    insertButton.addEventListener("click", () => {
-      openScriptInsertDialog(payload, segment.segment_id, chunkId, currentSpeaker);
-    });
-    actions.append(generateTake, insertButton);
-    header.append(label, select, actions);
-    block.append(header, text, scriptAudioTakeControls(payload, segment));
-    if (segment.validation_errors.length > 0) {
-      const errors = document.createElement("p");
-      errors.className = "segment-errors";
-      errors.textContent = segment.validation_errors.join("; ");
-      block.appendChild(errors);
+    actions.append(
+      agenticReviewButton("Edit speaker and emotion", () => openAgenticReview(payload, segment, characters, "assign")),
+      agenticReviewButton("Split", () => openAgenticReview(payload, segment, characters, "split"))
+    );
+    if (segment.next_segment_id) {
+      const merge = agenticReviewButton("Merge with next", async () => {
+        merge.disabled = true;
+        try {
+          const pair = await api(scriptCollectionURL(payload.project_id, {
+            segment_id: segment.next_segment_id, limit: 1,
+          }));
+          if (pair.review_revision !== payload.review_revision || !pair.segments.length) {
+            throw new Error("The script changed. Reload it before merging.");
+          }
+          openAgenticReview(payload, segment, characters, "merge", pair.segments[0]);
+        } catch (error) {
+          setStatus("global-status", error.message, true);
+        } finally {
+          merge.disabled = false;
+        }
+      });
+      actions.append(merge);
     }
-    fragment.appendChild(block);
-    appendStagedScriptInserts(fragment, payload, segment.segment_id, chunkId);
+    actions.append(generateTakeButton(payload, segment, panel));
+    block.append(actions, scriptAudioTakeControls(payload, segment));
   }
+  return block;
+}
+
+function legacyScriptCard(payload, segment, panel) {
+  const fragment = document.createDocumentFragment();
+  const chunkId = segment.chunk_id || payload.selected_chunk_id || payload.chunk_id;
+  const editKey = scriptSpeakerEditKey(segment.segment_id, chunkId);
+  const edit = state.scriptSpeakerEdits.updates[editKey];
+  const currentSpeaker = edit?.speaker || segment.speaker;
+  const currentText = edit?.text ?? segment.text;
+  const block = cardNode(`segment ${segment.validation_status}`);
+  block.dataset.speakerKind = segment.speaker_kind || (currentSpeaker === "narrator" ? "narrator" : "character");
+  const header = document.createElement("div");
+  header.className = "script-card-header";
+  const chunkLabel = segment.chunk_id ? `${segment.chunk_id} · ` : "";
+  const label = document.createElement("span");
+  label.className = "speaker speaker-label card-secondary";
+  label.textContent = `${chunkLabel}${segment.segment_id}`;
+  const select = speakerSelect(scriptEditableSpeakers(payload), currentSpeaker);
+  select.addEventListener("change", () => {
+    stageScriptContentEdit(
+      segment,
+      select.value,
+      text.value,
+      chunkId,
+      editKey
+    );
+  });
+  const actions = document.createElement("div");
+  actions.className = "script-card-actions";
+  const generateTake = generateTakeButton(payload, segment, panel);
+  const text = document.createElement("textarea");
+  text.className = "script-text-editor";
+  text.value = currentText;
+  text.setAttribute("aria-label", `Script text for ${segment.segment_id}`);
+  text.addEventListener("input", () => {
+    stageScriptContentEdit(
+      segment,
+      select.value,
+      text.value,
+      chunkId,
+      editKey
+    );
+  });
+  const insertButton = document.createElement("button");
+  insertButton.type = "button";
+  insertButton.textContent = "insert below";
+  insertButton.addEventListener("click", () => {
+    openScriptInsertDialog(payload, segment.segment_id, chunkId, currentSpeaker);
+  });
+  actions.append(generateTake, insertButton);
+  header.append(label, select, actions);
+  block.append(header, text, scriptAudioTakeControls(payload, segment));
+  if (segment.validation_errors.length > 0) {
+    const errors = document.createElement("p");
+    errors.className = "segment-errors";
+    errors.textContent = segment.validation_errors.join("; ");
+    block.appendChild(errors);
+  }
+  fragment.append(block);
+  appendStagedScriptInserts(fragment, payload, segment.segment_id, chunkId);
   return fragment;
 }
 
@@ -2227,12 +2655,9 @@ function scriptAudioTakeControls(payload, segment) {
   effectStatus.className = "script-take-status";
   effectStatus.setAttribute("role", "status");
 
-  const player = document.createElement("audio");
   let previewTake = takes.find((take) => take.selected) || takes[0];
-  function loadPreview() {
-    if (!previewTake) return;
-    player.src = previewTake.audio_url + (effect ? `?effect=${effect}` : "");
-  }
+  const play = previewAudioButton("Play take", () => previewTake &&
+    previewTake.audio_url + (effect ? `?effect=${effect}` : ""));
 
   effectSelect.addEventListener("change", async () => {
     effectSelect.disabled = true;
@@ -2245,8 +2670,8 @@ function scriptAudioTakeControls(payload, segment) {
       );
       effect = nextEffect;
       segment.audio_effect = effect || null;
-      loadPreview();
       effectStatus.textContent = "Effect saved";
+      updateVisibleScriptTakes({ segmentIds: new Set([segment.segment_id]) });
     } catch (error) {
       effectSelect.value = effect;
       effectStatus.textContent = error.message;
@@ -2265,10 +2690,6 @@ function scriptAudioTakeControls(payload, segment) {
   }
 
   let selectedTakeNumber = segment.take_rejected ? 0 : previewTake.take_number;
-  player.controls = true;
-  player.preload = "none";
-  player.className = "voice-audio script-take-player";
-  loadPreview();
 
   const takeLabel = document.createElement("label");
   takeLabel.className = "script-take-picker";
@@ -2301,8 +2722,10 @@ function scriptAudioTakeControls(payload, segment) {
         { method: "POST", body: JSON.stringify({ take_number: selectedTakeNumber }) }
       );
       selectedTakeNumber = 0;
+      segment.take_rejected = true;
       takeSelect.value = "0";
       status.textContent = "take rejected";
+      updateVisibleScriptTakes({ segmentIds: new Set([segment.segment_id]) });
     } catch (error) {
       reject.disabled = false;
       status.textContent = error.message;
@@ -2327,10 +2750,12 @@ function scriptAudioTakeControls(payload, segment) {
         }
       );
       previewTake = selectedTake;
-      loadPreview();
+      for (const take of takes) take.selected = take === selectedTake;
+      segment.take_rejected = false;
       selectedTakeNumber = selectedTake.take_number;
       reject.disabled = false;
       status.textContent = "selected for final audiobook";
+      updateVisibleScriptTakes({ segmentIds: new Set([segment.segment_id]) });
     } catch (error) {
       takeSelect.value = String(selectedTakeNumber);
       status.textContent = error.message;
@@ -2339,7 +2764,7 @@ function scriptAudioTakeControls(payload, segment) {
       takeSelect.disabled = false;
     }
   });
-  controls.append(player, takeLabel, reject, status, effectLabel, effectStatus);
+  controls.append(play, takeLabel, reject, status, effectLabel, effectStatus);
   return controls;
 }
 
@@ -2367,7 +2792,7 @@ function appendStagedScriptInserts(fragment, payload, afterSegmentId, chunkId) {
         (candidate) => candidate !== insert
       );
       updateScriptEditControls();
-      refreshPanels();
+      refreshViews("scripts");
     });
     card.append(label, text, remove);
     fragment.appendChild(card);
@@ -2382,21 +2807,32 @@ function scriptEditToolbar(payload, panel) {
   const filter = document.createElement("select");
   filter.className = "script-speaker-filter";
   filter.appendChild(new Option("All speakers", ""));
-  const labels = new Map(payload.agentic ? payload.segments.map((segment) => [
-    segment.speaker,
-    [segment.display_name, segment.age_stage, segment.character_id].filter(Boolean).join(" · "),
-  ]) : []);
+  const labels = payload.speaker_labels || {};
   for (const speaker of scriptFilterSpeakers(payload, panel)) {
-    filter.appendChild(new Option(labels.get(speaker) || speaker, speaker));
+    filter.appendChild(new Option(labels[speaker] || speaker, speaker));
   }
   filter.value = state.scriptSpeakerFilters[panel] || "";
   filter.addEventListener("change", () => {
     state.scriptSpeakerFilters[panel] = filter.value;
-    renderPanel(panel);
+    renderPanel(panel, { resetScroll: true });
   });
   filterLabel.appendChild(filter);
+  const search = document.createElement("input");
+  search.type = "search";
+  search.placeholder = "Search scripts";
+  search.setAttribute("aria-label", "Search scripts");
+  search.value = state.scriptSearch[panel];
+  let searchTimer;
+  search.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      if (!search.isConnected || state.panelViews[panel] !== "scripts") return;
+      state.scriptSearch[panel] = search.value.trim();
+      renderPanel(panel, { resetScroll: true });
+    }, 200);
+  });
   if (payload.agentic) {
-    toolbar.append(filterLabel);
+    toolbar.append(filterLabel, search);
     return toolbar;
   }
   const saveButton = document.createElement("button");
@@ -2421,7 +2857,7 @@ function scriptEditToolbar(payload, panel) {
       });
       clearScriptSpeakerEdits();
       status.textContent = "saved";
-      await refreshPanels();
+      await refreshViews("scripts", "characters");
     } catch (error) {
       saveButton.disabled = false;
       status.textContent = error.message;
@@ -2451,7 +2887,7 @@ function scriptEditToolbar(payload, panel) {
   insertButton.type = "button";
   insertButton.textContent = "insert at start";
   insertButton.addEventListener("click", () => {
-    const firstChunkId = payload.segments?.[0]?.chunk_id;
+    const firstChunkId = payload.first_chunk_id;
     openScriptInsertDialog(
       payload,
       null,
@@ -2472,7 +2908,7 @@ function scriptEditToolbar(payload, panel) {
         { method: "POST" }
       );
       status.textContent = "source snapshot refreshed and spans repaired";
-      await refreshPanels();
+      await refreshViews("scripts", "characters");
     } catch (error) {
       repairButton.disabled = false;
       status.textContent = error.message;
@@ -2487,7 +2923,7 @@ function scriptEditToolbar(payload, panel) {
   discardButton.addEventListener("click", () => {
     clearScriptSpeakerEdits();
     updateScriptEditControls();
-    refreshPanels();
+    refreshViews("scripts");
   });
   toolbar.append(
     unifyButton,
@@ -2496,6 +2932,7 @@ function scriptEditToolbar(payload, panel) {
     repairButton,
     discardButton,
     filterLabel,
+    search,
     status
   );
   return toolbar;
@@ -2649,7 +3086,7 @@ function openScriptInsertDialog(payload, afterSegmentId, chunkId, defaultSpeaker
     dialog.close();
     setStatus("global-status", "script insertion staged");
     updateScriptEditControls();
-    refreshPanels();
+    refreshViews("scripts");
   });
   actions.append(cancel, confirm);
   dialog.append(title, speakerLabel, textLabel, actions);
@@ -2985,6 +3422,7 @@ function fieldLine(label, value) {
 
 document.addEventListener("DOMContentLoaded", () => {
   populateViewSelects();
+  el("project-id").value = state.projectId;
   setupKaggleControls();
   syncGlobalAudioButtons();
   el("generate-all-button").addEventListener("click", () => {
@@ -2997,6 +3435,7 @@ document.addEventListener("DOMContentLoaded", () => {
       setStatus("global-status", error.message, true)
     );
   });
+  el("preview-audio-player").addEventListener("ended", releasePreviewAudio);
   el("global-audio-player").addEventListener("ended", () => {
     playNextGlobalAudio().catch((error) =>
       stopGlobalPlayback(`playback failed: ${error.message}`, true)
@@ -3019,6 +3458,8 @@ document.addEventListener("DOMContentLoaded", () => {
     );
   });
   el("project-id").addEventListener("change", async (event) => {
+    sourceRequest?.abort();
+    releasePreviewAudio();
     stopPolling();
     stopGlobalPlayback();
     state.projectId = event.target.value.trim();
@@ -3041,6 +3482,10 @@ function kagglePath(projectId = state.projectId) {
   return `/api/projects/${encodeURIComponent(projectId)}/kaggle`;
 }
 
+function selectedKaggleEngine() {
+  return state.ttsBackend === "kaggle-index" ? "index" : "qwen";
+}
+
 function canGenerateTakes(payload) {
   return state.ttsBackend !== "local" || payload.tts_generation_enabled;
 }
@@ -3049,7 +3494,7 @@ async function startTakeGeneration(projectId, payload, panel) {
   if (state.ttsBackend !== "local") {
     const job = await api(kagglePath(projectId) + "/jobs", {
       method: "POST",
-      body: JSON.stringify({ ...payload, engine: state.ttsBackend === "kaggle-index" ? "index" : "qwen", batch_size: Number(el("kaggle-batch-size").value) }),
+      body: JSON.stringify({ ...payload, engine: selectedKaggleEngine(), batch_size: Number(el("kaggle-batch-size").value), gpu_workers: Number(el("kaggle-gpu-workers").value) }),
     });
     await authorizeKaggleJob(job, panel);
     return;
@@ -3104,25 +3549,46 @@ function kaggleButton(label, callback) {
 async function refreshKaggleControls() {
   if (!state.projectId) return;
   const path = kagglePath();
-  const [jobs, inventory] = await Promise.allSettled([
-    api(path + "/jobs"), api(path + "/voices"),
+  const [jobs, inventory, resources] = await Promise.allSettled([
+    api(path + "/jobs"), api(path + "/voices"), api(path + "/resources"),
   ]);
   if (path !== kagglePath()) return;
+  const resourcesNode = el("kaggle-resources");
+  if (resources.status === "fulfilled") {
+    renderKaggleResources(path, resources.value);
+  } else {
+    resourcesNode.textContent = resources.reason.message;
+  }
   const jobsNode = el("kaggle-jobs");
   jobsNode.replaceChildren();
   if (jobs.status === "fulfilled") {
     for (const job of jobs.value.jobs) {
       const row = cardNode("info-card");
-      row.append(fieldLine(job.purpose.replaceAll("_", " "), job.status));
+      row.append(fieldLine(`${job.phase} · ${job.purpose.replaceAll("_", " ")}`, job.status));
       const summary = document.createElement("p");
-      summary.textContent = `${job.completed_segments} / ${job.total_segments} audio results · ${job.batch_count} GPU runs`;
+      summary.textContent = `${job.completed_segments} / ${job.total_segments} audio results · ${job.remaining_segments} remaining · ${job.batch_count} GPU runs`;
       row.append(summary);
+      for (const batch of job.batch_details) {
+        const runtime = batch.runtime;
+        const timings = [batch.queue_seconds_observed == null ? "" : `queue observed ${Math.round(batch.queue_seconds_observed)} s`];
+        if (runtime) {
+          if (runtime.gpu_count != null) timings.push(`${runtime.active_gpu_workers ?? 1} active / ${runtime.gpu_count} allocated GPUs`);
+          if (runtime.initialize_seconds != null) timings.push(`initialization ${Math.round(runtime.initialize_seconds)} s`);
+          if (runtime.synthesis_seconds != null) timings.push(`synthesis ${Math.round(runtime.synthesis_seconds)} s`);
+        }
+        if (timings.some(Boolean)) row.append(fieldLine(`Run ${batch.index + 1}`, timings.filter(Boolean).join(" · ")));
+      }
       if (!job.authorized && !job.terminal) {
         row.append(kaggleButton("review and submit", () => authorizeKaggleJob(job)));
       } else if (!job.terminal) {
-        row.append(kaggleButton("monitor", async () => startPolling(job, "")));
+        if (job.status !== "paused") row.append(kaggleButton("monitor", async () => startPolling(job, "")));
+        const action = job.pause_after_batch ? "resume" : "pause";
+        row.append(kaggleButton(action === "pause" ? "pause after current run" : "resume submissions", async () => {
+          await api(path + `/jobs/${job.job_id}/${action}`, { method: "POST" });
+          await refreshKaggleControls();
+        }));
       } else if (job.status !== "complete") {
-        if (job.executions.length) {
+        if (job.batch_details.some((batch) => batch.recoverable)) {
           row.append(kaggleButton("recover existing run", async () => {
             const resumed = await api(path + `/jobs/${job.job_id}/recover`, { method: "POST" });
             startPolling(resumed, "");
@@ -3146,7 +3612,7 @@ async function refreshKaggleControls() {
       for (const dataset of job.datasets) {
         const link = document.createElement("a");
         link.href = "https://www.kaggle.com/datasets/" + dataset.split("/").map(encodeURIComponent).join("/");
-        link.textContent = "Private voice snapshot";
+        link.textContent = `Private voice library · ${dataset.split("/").at(-1)}`;
         link.target = "_blank";
         link.rel = "noreferrer";
         row.append(link);
@@ -3180,7 +3646,7 @@ async function refreshKaggleControls() {
     if (!selected.size) throw new Error("Choose voices to validate.");
     const job = await api(path + "/jobs", {
       method: "POST",
-      body: JSON.stringify({ purpose: "validation", voice_ids: [...selected] }),
+      body: JSON.stringify({ purpose: "validation", engine: selectedKaggleEngine(), voice_ids: [...selected] }),
     });
     await authorizeKaggleJob(job);
   });
@@ -3189,7 +3655,8 @@ async function refreshKaggleControls() {
     const label = document.createElement("label");
     const check = document.createElement("input");
     check.type = "checkbox";
-    check.disabled = ["missing or invalid asset", "model incompatibility"].includes(voice.status);
+    const role = selectedKaggleEngine() === "index" ? "reference_audio" : "qwen_prompt";
+    check.disabled = resources.value?.library.voices[voice.voice_id]?.synchronization[role] !== "synchronized";
     check.addEventListener("change", () => {
       if (check.checked) selected.add(voice.voice_id);
       else selected.delete(voice.voice_id);
@@ -3208,6 +3675,58 @@ async function refreshKaggleControls() {
     group.append(row);
   }
   voicesNode.append(group);
+}
+
+function renderKaggleResources(path, resources) {
+  const node = el("kaggle-resources");
+  const library = resources.library;
+  const details = document.createElement("details");
+  const title = document.createElement("summary");
+  title.textContent = library.binding
+    ? `Voice library · version ${library.binding.version}${library.pending_version ? ` · version ${library.pending_version} processing` : ""}`
+    : library.pending_version ? `Voice library · version ${library.pending_version} processing` : "Voice library · awaiting synchronization";
+  details.append(title);
+  if (library.remote) {
+    details.append(fieldLine("Kaggle dataset", `version ${library.remote.version} · ${library.remote.status}`));
+  }
+  const field = document.createElement("input");
+  field.placeholder = "Additional registered voice IDs, separated by commas";
+  field.setAttribute("aria-label", "Additional registered voice IDs");
+  details.append(field, kaggleButton("inspect and synchronize", async () => {
+    const additional = field.value.split(",").map((value) => value.trim()).filter(Boolean);
+    const { library: draft } = await api(path + `/resources?include=${encodeURIComponent(additional.join(","))}`);
+    const names = Object.keys(draft.voices).join(", ");
+    const size = (draft.bytes / 1048576).toFixed(1);
+    if (!window.confirm(`Synchronize ${Object.keys(draft.voices).length} voices (${size} MiB of current assets) to your private Kaggle library? Includes original recordings, prompts and portable metadata. Changed libraries publish a new version.\n\n${names}`)) return;
+    await api(path + "/library", {
+      method: "POST", body: JSON.stringify({ approval_sha256: draft.approval_sha256, additional_voices: additional }),
+    });
+    await refreshKaggleControls();
+  }));
+  for (const [voice, row] of Object.entries(library.voices)) {
+    const { qwen_prompt: prompt, reference_audio: reference, metadata } = row.synchronization;
+    details.append(fieldLine(voice, `Qwen ${prompt} · audio ${reference} · metadata ${metadata} · Qwen ${row.compatibility.qwen} · IndexTTS ${row.compatibility.index}`));
+  }
+  const remote = kaggleButton("check remote resources", async () => {
+    renderKaggleResources(path, await api(path + "/resources?remote=true"));
+  });
+  const models = document.createElement("div");
+  models.append(remote);
+  for (const [engine, model] of Object.entries(resources.models)) {
+    const row = cardNode("info-card");
+    row.append(fieldLine(model.model_id, `${model.state} · ${model.revision}${model.binding ? ` · resource v${model.binding.version}` : ""}`));
+    if (model.error) row.append(fieldLine("Provisioning failure", model.error));
+    if (["ready", "unprovisioned", "failed"].includes(model.state)) {
+      row.append(kaggleButton(model.state === "ready" ? "provision replacement" : "provision model", async () => {
+        await api(path + `/models/${engine}`, {
+          method: "POST", body: JSON.stringify({ replace: model.state === "ready" || model.state === "failed" }),
+        });
+        await refreshKaggleControls();
+      }));
+    }
+    models.append(row);
+  }
+  node.replaceChildren(details, models);
 }
 
 function setupKaggleControls() {

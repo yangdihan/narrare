@@ -5,6 +5,7 @@ import re
 import tempfile
 import threading
 import uuid
+from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -32,6 +33,11 @@ from core.models.audiobook import (
 )
 from core.models.character import CharacterCurationAddition, CharacterCurationUpdate
 from core.models.ir import ScriptSegment
+from core.models.voice import (
+    AudioTakeManifest,
+    VoiceAssignment,
+    VoiceAssignmentArtifact,
+)
 from core.pipeline.agentic_review import HumanEdit, apply_human_edit
 from core.pipeline.audiobook_assembly import (
     DEFAULT_BACKGROUND_MUSIC_GAIN_DB,
@@ -62,6 +68,7 @@ from core.pipeline.kaggle_jobs import KaggleJobs, VALIDATION_PROJECT, wait_for_j
 from core.pipeline.qwen_tts import qwen_delete_readiness_report
 from core.pipeline.script_artifact_selection import (
     InvalidAgenticScript,
+    ProductionScript,
     is_agentic_project,
     preferred_script_artifact_paths,
     read_production_script,
@@ -87,6 +94,8 @@ from core.pipeline.speaker_key_review import (
 from core.pipeline.voice_assets import load_voice_inventory
 from core.pipeline.voice_assignment import (
     AudioGenerationProgress,
+    build_voice_assignment_artifact,
+    build_voice_assignment_templates,
     build_voice_assignment_view,
     generate_audio_take,
     generate_voice_sample,
@@ -112,6 +121,10 @@ from tts.kaggle.client import KaggleClient, KaggleError
 from tts.kaggle.contract import Job, TERMINAL_STATES
 from tts.kaggle.inventory import compatibility_inventory
 from tts.qwen.adapter import QwenTTSAdapter
+
+from ui.web.audio_take_index import AudioTakeIndex, InvalidAudioMetadata
+from ui.web.revision_cache import RevisionCache, SnapshotChanged, file_revision
+from ui.web.script_index import ScriptIndex
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -169,6 +182,22 @@ class VoiceSampleRequest(BaseModel):
     voice_profile_id: str
 
 
+class DraftScriptSegment(BaseModel):
+    segment_id: str
+    chunk_id: str
+    speaker: str
+    text: str
+
+
+class DraftScriptRangeQuery(BaseModel):
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=24, ge=1, le=100)
+    speaker: str | None = Field(default=None, max_length=160)
+    q: str = Field(default="", max_length=200)
+    context: bool = False
+    drafts: list[DraftScriptSegment] = Field(max_length=30_000)
+
+
 class VoiceAssignmentRequest(BaseModel):
     assignments: dict[str, str]
 
@@ -190,10 +219,21 @@ class KaggleJobRequest(BaseModel):
     voice_ids: list[str] | None = None
     only_missing: bool = True
     batch_size: int = Field(default=40, ge=1, le=100)
+    gpu_workers: Literal[1, 2] = 2
+    allow_model_download: bool = False
 
 
 class KaggleAuthorizationRequest(BaseModel):
     confirmed: bool = False
+
+
+class KaggleLibraryRequest(BaseModel):
+    approval_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    additional_voices: list[str] = Field(default_factory=list)
+
+
+class KaggleModelRequest(BaseModel):
+    replace: bool = False
 
 
 class AudioTakeSelectionRequest(BaseModel):
@@ -420,6 +460,22 @@ def create_app(
     app.state.voice_root = app.state.voice_inventory_path.parent
     app.state.kaggle_threads = {}
     app.state.kaggle_lock = threading.Lock()
+    app.state.production_scripts = RevisionCache[ProductionScript](
+        max_entries=8, max_bytes=32 * 1024**2
+    )
+    app.state.audio_take_index = AudioTakeIndex()
+    app.state.script_indexes = RevisionCache[tuple[ProductionScript, ScriptIndex]](
+        max_entries=8, max_bytes=32 * 1024**2
+    )
+    app.state.legacy_script_indexes = RevisionCache[
+        tuple[dict[str, Any], ScriptIndex] | None
+    ](max_entries=8, max_bytes=24 * 1024**2)
+    app.state.casting_templates = RevisionCache[tuple[VoiceAssignment, ...]](
+        max_entries=8, max_bytes=24 * 1024**2
+    )
+    app.state.casting_assignments = RevisionCache[VoiceAssignmentArtifact](
+        max_entries=8, max_bytes=32 * 1024**2
+    )
 
     templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
     app.mount(
@@ -428,11 +484,16 @@ def create_app(
         name="static",
     )
 
+    @app.exception_handler(InvalidAudioMetadata)
     @app.exception_handler(InvalidAgenticScript)
-    async def invalid_agentic_script(
-        request: Request, exc: InvalidAgenticScript
+    async def invalid_project_data(
+        request: Request, exc: InvalidAgenticScript | InvalidAudioMetadata
     ) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(SnapshotChanged)
+    async def snapshot_changing(request: Request, exc: SnapshotChanged) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request) -> HTMLResponse:
@@ -457,6 +518,7 @@ def create_app(
     def get_source(
         request: Request,
         path: str = Query(..., min_length=1),
+        summary: bool = False,
     ) -> dict[str, Any]:
         source_path = _resolve_source_path(request, path)
         text = source_path.read_text(encoding="utf-8")
@@ -464,7 +526,7 @@ def create_app(
             "name": source_path.name,
             "path": str(source_path),
             "default_project_id": _default_project_id(source_path),
-            "text": text,
+            **({} if summary else {"text": text}),
             "character_count": len(text),
         }
 
@@ -488,6 +550,25 @@ def create_app(
         if not workspace.chunks_path.exists():
             raise HTTPException(status_code=404, detail="chunks artifact not found")
         return _chunks_response(workspace)
+
+    @app.get("/api/projects/{project_id}/metadata")
+    def get_project_metadata(request: Request, project_id: str) -> dict[str, Any]:
+        workspace = _workspace(request, project_id)
+        agentic = is_agentic_project(workspace)
+        published = (
+            _agentic_paths(workspace)[0].is_file()
+            if agentic
+            else workspace.script_artifact_path(COMPLETE_SCRIPT_CHUNK_ID).is_file()
+        )
+        source = _source_path_from_manifest(workspace)
+        return {
+            "project_id": project_id,
+            "agentic": agentic,
+            "source_name": source.name if source else None,
+            "published_script_exists": published,
+            "casting_exists": workspace.voice_assignments_path.is_file(),
+            "final_audiobook_exists": workspace.final_audiobook_path.is_file(),
+        }
 
     @app.get("/api/projects/{project_id}/artifact-options")
     def get_artifact_options(request: Request, project_id: str) -> dict[str, Any]:
@@ -515,6 +596,10 @@ def create_app(
         view_type: str,
         source_path: str | None = None,
         chunk_id: str | None = None,
+        compact: bool = False,
+        offset: int = Query(0, ge=0),
+        limit: int = Query(24, ge=1, le=100),
+        context: bool = True,
     ) -> dict[str, Any]:
         workspace = _workspace(request, project_id)
         view_type = _canonical_view_type(view_type)
@@ -538,12 +623,127 @@ def create_app(
         if view_type == "scene_summary":
             return _scene_summary_view(workspace)
         if view_type == "characters":
-            return _characters_view(request, workspace)
+            if compact and is_agentic_project(workspace):
+                return _casting_range(
+                    request, workspace, offset, limit, context=context
+                )
+            return _characters_view(request, workspace, compact=compact)
         if view_type == "scripts":
-            return _scripts_view(workspace, chunk_id)
+            return _scripts_view(workspace, chunk_id, request=request)
         if view_type == "concat":
-            return _concat_view(request, workspace)
+            return _concat_view(request, workspace, compact=compact)
         raise HTTPException(status_code=404, detail="unknown view type")
+
+    @app.get("/api/projects/{project_id}/script-segments")
+    def get_script_segments(
+        request: Request,
+        project_id: str,
+        offset: int = Query(0, ge=0),
+        from_position: int | None = Query(None, ge=0),
+        limit: int = Query(30, ge=1, le=100),
+        segment_id: str | None = Query(None, max_length=120),
+        synthesis: Literal["ready", "missing", "stale", "rejected"] | None = None,
+        speaker: str | None = Query(None, max_length=160),
+        character_id: str | None = Query(None, max_length=120),
+        age_stage: str | None = Query(None, max_length=32),
+        speaker_kind: str | None = Query(None, max_length=32),
+        q: str = Query("", max_length=200),
+        references: bool = False,
+        context: bool = False,
+    ) -> dict[str, Any]:
+        return _script_segment_range(
+            request,
+            _workspace(request, project_id),
+            offset,
+            limit,
+            segment_id=segment_id,
+            from_position=from_position,
+            synthesis=synthesis,
+            speaker=speaker,
+            character_id=character_id,
+            age_stage=age_stage,
+            speaker_kind=speaker_kind,
+            query=q,
+            references=references,
+            context=context,
+        )
+
+    @app.post("/api/projects/{project_id}/script-segments/query")
+    def query_script_drafts(
+        request: Request, project_id: str, payload: DraftScriptRangeQuery
+    ) -> dict[str, Any]:
+        workspace = _workspace(request, project_id)
+        _ensure_legacy_script(workspace)
+        return _script_segment_range(
+            request,
+            workspace,
+            payload.offset,
+            payload.limit,
+            segment_id=None,
+            synthesis=None,
+            speaker=payload.speaker,
+            character_id=None,
+            age_stage=None,
+            speaker_kind=None,
+            query=payload.q,
+            references=False,
+            context=payload.context,
+            drafts={(row.chunk_id, row.segment_id): row for row in payload.drafts},
+        )
+
+    @app.get("/api/projects/{project_id}/audio/take-state")
+    def get_audio_take_state(
+        request: Request, project_id: str, segment_id: list[str] = Query()
+    ) -> dict[str, Any]:
+        if not 1 <= len(segment_id) <= 80 or any(
+            len(item) > 120 for item in segment_id
+        ):
+            raise HTTPException(422, "Supply 1 to 80 segment IDs")
+        workspace = _workspace(request, project_id)
+        if is_agentic_project(workspace) and _agentic_paths(workspace)[0].is_file():
+            production, index = _agentic_script_index(request, workspace)
+            revision = production.agentic.global_review.revision
+        else:
+            snapshot = _legacy_script_index(request, workspace)
+            if snapshot is None:
+                raise HTTPException(404, "Script artifact not found")
+            _, index = snapshot
+            revision = None
+        rows = [
+            index.rows[position]
+            for item in dict.fromkeys(segment_id)
+            for position in index.by_id.get(item, [])
+        ]
+        return {
+            "review_revision": revision,
+            "segments": _segments_with_audio_takes(
+                workspace,
+                [
+                    {
+                        "position": row.position,
+                        "segment_id": row.segment_id,
+                        "speaker": row.speaker,
+                        "text": row.text,
+                    }
+                    for row in rows
+                ],
+                audio_index=request.app.state.audio_take_index,
+            ),
+        }
+
+    @app.get("/api/projects/{project_id}/script-review")
+    def get_script_review(
+        request: Request,
+        project_id: str,
+        offset: int = Query(0, ge=0),
+        limit: int = Query(30, ge=1, le=100),
+    ) -> dict[str, Any]:
+        workspace = _workspace(request, project_id)
+        if not _agentic_paths(workspace)[0].is_file():
+            raise HTTPException(404, "Published Agentic Script not found")
+        _, index = _agentic_script_index(request, workspace)
+        issues = index.review_issues
+        return {"items": issues[offset : offset + limit], "count": len(issues)}
 
     @app.post("/api/voice-samples")
     async def create_voice_sample_endpoint(
@@ -727,9 +927,54 @@ def create_app(
         service = _kaggle_service(request, project_id)
         jobs = service.list()
         for job in jobs:
-            if job.authorized and job.state not in TERMINAL_STATES:
+            if job.authorized and job.state not in TERMINAL_STATES | {"paused"}:
                 _monitor_kaggle(request.app, service, job.job_id)
         return {"jobs": [_kaggle_job_payload(service, job) for job in jobs]}
+
+    @app.get("/api/projects/{project_id}/kaggle/resources")
+    def kaggle_resources(
+        request: Request, project_id: str, remote: bool = False, include: str = ""
+    ) -> dict[str, Any]:
+        service = _kaggle_service(request, project_id)
+        try:
+            return {
+                "library": service.library_status(
+                    set(filter(None, include.split(","))), remote=remote
+                ),
+                "models": {
+                    engine: service.models.status(engine, remote=remote)
+                    for engine in ("qwen", "index")
+                },
+            }
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/kaggle/library")
+    def kaggle_synchronize(
+        request: Request, project_id: str, payload: KaggleLibraryRequest
+    ) -> dict[str, Any]:
+        service = _kaggle_service(request, project_id)
+        try:
+            return service.voice_library.synchronize(
+                payload.approval_sha256, set(payload.additional_voices)
+            ).model_dump(mode="json")
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/kaggle/models/{engine}")
+    def kaggle_provision_model(
+        request: Request,
+        project_id: str,
+        engine: Literal["qwen", "index"],
+        payload: KaggleModelRequest,
+    ) -> dict[str, Any]:
+        service = _kaggle_service(request, project_id)
+        try:
+            return service.models.provision(engine, replace=payload.replace).model_dump(
+                mode="json"
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/projects/{project_id}/kaggle/jobs")
     def prepare_kaggle_job(
@@ -742,7 +987,9 @@ def create_app(
             if payload.purpose == "bootstrap":
                 job = service.prepare_bootstrap()
             elif payload.purpose == "validation":
-                job = service.prepare_validation(payload.voice_ids)
+                job = service.prepare_validation(
+                    payload.voice_ids, engine=payload.engine, persistent=True
+                )
             else:
                 if payload.assignments is not None:
                     save_voice_assignments(
@@ -755,6 +1002,8 @@ def create_app(
                     segment_ids={payload.segment_id} if payload.segment_id else None,
                     batch_size=payload.batch_size,
                     engine=payload.engine,
+                    gpu_workers=payload.gpu_workers,
+                    allow_model_download=payload.allow_model_download,
                 )
         except (ValueError, OSError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -764,7 +1013,7 @@ def create_app(
     def kaggle_job(request: Request, project_id: str, job_id: str) -> dict[str, Any]:
         service = _kaggle_service(request, project_id)
         job = _get_kaggle_job(service, job_id)
-        if job.authorized and job.state not in TERMINAL_STATES:
+        if job.authorized and job.state not in TERMINAL_STATES | {"paused"}:
             _monitor_kaggle(request.app, service, job.job_id)
         return _kaggle_job_payload(service, job)
 
@@ -773,7 +1022,7 @@ def create_app(
         request: Request,
         project_id: str,
         job_id: str,
-        action: Literal["authorize", "recover", "retry"],
+        action: Literal["authorize", "recover", "retry", "pause", "resume"],
         authorization: KaggleAuthorizationRequest | None = None,
     ) -> dict[str, Any]:
         service = _kaggle_service(request, project_id)
@@ -783,6 +1032,8 @@ def create_app(
                 job = service.retry(job_id)
             elif action == "recover":
                 job = service.recover(job_id)
+            elif action in {"pause", "resume"}:
+                job = service.set_paused(job_id, action == "pause")
             else:
                 if (
                     request.headers.get("content-type", "").split(";")[0]
@@ -796,7 +1047,7 @@ def create_app(
                 job = service.authorize(job_id)
         except (OSError, ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if job.authorized and job.state not in TERMINAL_STATES:
+        if job.authorized and job.state not in TERMINAL_STATES | {"paused"}:
             _monitor_kaggle(request.app, service, job.job_id)
         return _kaggle_job_payload(service, job)
 
@@ -828,6 +1079,7 @@ def create_app(
                     filename=filename,
                     transcript=transcript,
                     language=language,
+                    persistent=True,
                 )
             except (ValueError, OSError, RuntimeError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1136,6 +1388,7 @@ def create_app(
         request: Request,
         project_id: str,
         payload: VoiceAssignmentRequest,
+        compact: bool = False,
     ) -> dict[str, Any]:
         try:
             result = save_voice_assignments(
@@ -1145,7 +1398,16 @@ def create_app(
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"project_id": project_id, "assignments": _assignment_payloads(result)}
+        assignments = (
+            [
+                row.model_dump(include={"speaker", "voice_profile_id"})
+                for row in result.assignments
+                if row.speaker in payload.assignments
+            ]
+            if compact
+            else _assignment_payloads(result)
+        )
+        return {"project_id": project_id, "assignments": assignments}
 
     @app.post("/api/projects/{project_id}/audio/jobs")
     def start_audio_generation_job(
@@ -1201,8 +1463,8 @@ def create_app(
         payload: AudioAssemblyJobRequest,
     ) -> dict[str, Any]:
         workspace = _workspace(request, project_id)
-        script_payload = _scripts_view(workspace, None)
-        if not script_payload.get("available"):
+        script_payload = _continuous_script_payload(workspace, request=request)
+        if script_payload is None:
             raise HTTPException(status_code=404, detail="script artifact not found")
         ranges = _resolve_background_music_ranges(request, payload)
         pause_overrides = _resolve_script_pause_overrides(payload)
@@ -1371,6 +1633,7 @@ def _get_kaggle_job(service: KaggleJobs, job_id: str) -> Job:
 
 def _kaggle_job_payload(service: KaggleJobs, job: Job) -> dict[str, Any]:
     batches = job.batches
+    report = service.report(job.job_id)
     return {
         "job_id": job.job_id,
         "project_id": job.project_id,
@@ -1386,6 +1649,13 @@ def _kaggle_job_payload(service: KaggleJobs, job: Job) -> dict[str, Any]:
         "terminal": job.state in TERMINAL_STATES,
         "total_segments": sum(len(batch.manifest.segments) for batch in batches),
         "completed_segments": len(job.imported),
+        "remaining_segments": sum(len(batch.manifest.segments) for batch in batches)
+        - len(job.imported),
+        "segment_states": job.segment_states,
+        "pause_after_batch": job.pause_after_batch,
+        "batch_details": report["batches"],
+        "model_revision": batches[0].manifest.model_revision if batches else None,
+        "requested_gpu_workers": batches[0].manifest.gpu_workers if batches else None,
         "batch_count": len(batches),
         "submitted_batches": sum(
             batch.submitted_version is not None for batch in batches
@@ -1405,9 +1675,16 @@ def _kaggle_job_payload(service: KaggleJobs, job: Job) -> dict[str, Any]:
         ],
         "datasets": sorted(
             {
-                f"{job.owner}/{batch.manifest.dataset_slug}"
+                (
+                    batch.manifest.voice_library.ref
+                    if batch.manifest.voice_library
+                    else f"{job.owner}/{batch.manifest.dataset_slug}"
+                )
                 for batch in batches
-                if job.owner and batch.dataset_verified and batch.manifest.dataset_slug
+                if batch.manifest.voice_library
+                or (
+                    job.owner and batch.dataset_verified and batch.manifest.dataset_slug
+                )
             }
         ),
         "previews": (
@@ -1976,7 +2253,180 @@ def _scene_summary_view(workspace: Workspace) -> dict[str, Any]:
     }
 
 
-def _characters_view(request: Request, workspace: Workspace) -> dict[str, Any]:
+def _agentic_paths(workspace: Workspace) -> tuple[Path, Path]:
+    return (
+        workspace.project_root / ARTIFACT_FILENAME,
+        workspace.project_root / SOURCE_FILENAME,
+    )
+
+
+def _cached_production(request: Request, workspace: Workspace) -> ProductionScript:
+    paths = _agentic_paths(workspace)
+    cache: RevisionCache[ProductionScript] = request.app.state.production_scripts
+    return cache.read(
+        paths, lambda: read_production_script(paths[0], workspace.project_id)
+    )
+
+
+def _cached_agentic_casting(
+    request: Request, workspace: Workspace
+) -> VoiceAssignmentArtifact:
+    source_paths = (*_agentic_paths(workspace), workspace.character_registry_path)
+    templates: RevisionCache[tuple[VoiceAssignment, ...]] = (
+        request.app.state.casting_templates
+    )
+    cache: RevisionCache[VoiceAssignmentArtifact] = (
+        request.app.state.casting_assignments
+    )
+
+    def build() -> VoiceAssignmentArtifact:
+        rows = templates.read(
+            source_paths,
+            lambda: build_voice_assignment_templates(
+                workspace, _cached_production(request, workspace)
+            ),
+        )
+        return build_voice_assignment_artifact(
+            workspace.project_id,
+            workspace_root=workspace.root,
+            persist=False,
+            templates=rows,
+        )
+
+    return cache.read((*source_paths, workspace.voice_assignments_path), build)
+
+
+def _casting_range(
+    request: Request, workspace: Workspace, offset: int, limit: int, *, context: bool
+) -> dict[str, Any]:
+    if not _agentic_paths(workspace)[0].is_file():
+        return _empty_view(
+            workspace.project_id, "characters", "Script review is in progress."
+        )
+    paths = (
+        *_agentic_paths(workspace),
+        workspace.character_registry_path,
+        workspace.voice_assignments_path,
+    )
+    for _ in range(3):
+        revision = tuple(file_revision(path) for path in paths)
+        production, script_index = _agentic_script_index(request, workspace)
+        casting = _cached_agentic_casting(request, workspace)
+        if revision == tuple(file_revision(path) for path in paths):
+            break
+    else:
+        raise SnapshotChanged(
+            "Project files changed during casting. Retry the request."
+        )
+    artifact = production.agentic
+    cast = {row.character_id for row in casting.assignments}
+    characters = {
+        character.character_id: character for character in artifact.characters
+    }
+    uncast = [
+        character
+        for character in artifact.characters
+        if character.character_id not in cast
+    ]
+    assignment_count = len(casting.assignments)
+    items = []
+    character_fields = {
+        "character_id",
+        "name",
+        "profile",
+        "narrative_role",
+        "casting_suggestion",
+    }
+    for index in range(offset, min(offset + limit, assignment_count + len(uncast))):
+        if index < assignment_count:
+            row = casting.assignments[index]
+            character = characters.get(row.character_id)
+            items.append(
+                {
+                    "assignment": row.model_dump(
+                        include={
+                            "speaker",
+                            "display_name",
+                            "voice_profile_id",
+                            "age_stage",
+                            "representative_text",
+                        }
+                    ),
+                    "character": character.model_dump(include=character_fields)
+                    if character
+                    else None,
+                }
+            )
+        else:
+            items.append(
+                {
+                    "character": uncast[index - assignment_count].model_dump(
+                        include=character_fields
+                    )
+                }
+            )
+    response = {
+        "project_id": workspace.project_id,
+        "view_type": "characters",
+        "available": True,
+        "agentic": True,
+        "compact": True,
+        "offset": offset,
+        "casting_count": assignment_count,
+        "character_count": len(characters),
+        "unresolved_count": len(
+            script_index.fields["speaker_kind"].get("unresolved", ())
+        ),
+        "count": assignment_count + len(uncast),
+        "entries": items,
+        "review_revision": artifact.global_review.revision,
+    }
+    if context:
+        profiles = _voice_profiles_without_casting(request)
+        profile_ids = {profile["profile_id"] for profile in profiles}
+        response["voice_profiles"] = [
+            {
+                key: profile.get(key)
+                for key in ("profile_id", "display_name", "available", "sample_url")
+            }
+            for profile in profiles
+        ]
+        response["missing_voice_profile_ids"] = sorted(
+            {
+                row.voice_profile_id
+                for row in casting.assignments
+                if row.voice_profile_id
+            }
+            - profile_ids
+        )
+    return response
+
+
+def _characters_view(
+    request: Request, workspace: Workspace, *, compact: bool = False
+) -> dict[str, Any]:
+    if is_agentic_project(workspace):
+        paths = (
+            *_agentic_paths(workspace),
+            workspace.character_registry_path,
+            workspace.voice_assignments_path,
+        )
+        # Capture script and casting against one revision. A writer publishing in
+        # between the two reads must not pair the previous registry with new rows.
+        for _ in range(3):
+            revision = tuple(file_revision(path) for path in paths)
+            payload = _build_characters_view(request, workspace)
+            if revision == tuple(file_revision(path) for path in paths):
+                return payload
+        raise SnapshotChanged(
+            "Project files changed during casting. Retry the request."
+        )
+    return _build_characters_view(request, workspace, compact=compact)
+
+
+def _build_characters_view(
+    request: Request, workspace: Workspace, *, compact: bool = False
+) -> dict[str, Any]:
     agentic = is_agentic_project(workspace)
     if agentic:
         path = workspace.project_root / ARTIFACT_FILENAME
@@ -1984,7 +2434,7 @@ def _characters_view(request: Request, workspace: Workspace) -> dict[str, Any]:
             return _empty_view(
                 workspace.project_id, "characters", "Script review is in progress."
             )
-        production = read_production_script(path, workspace.project_id)
+        production = _cached_production(request, workspace)
         registry = {
             "project_id": workspace.project_id,
             "characters": [item.model_dump() for item in production.agentic.characters],
@@ -2002,64 +2452,97 @@ def _characters_view(request: Request, workspace: Workspace) -> dict[str, Any]:
     missing_voice_profile_ids: list[str] = []
     script_artifact_path: str | None = None
     try:
+        casting = _cached_agentic_casting(request, workspace) if agentic else None
         voice_view = build_voice_assignment_view(
             workspace.project_id,
             workspace_root=_state_path(request, "workspace_root"),
             voice_inventory_path=_state_path(request, "voice_inventory_path"),
+            agentic_assignments=casting,
         )
         assignments = _assignment_payloads(voice_view.assignments, workspace=workspace)
         missing_voice_profile_ids = voice_view.missing_voice_profile_ids
         script_artifact_path = str(voice_view.script_artifact_path)
-    except InvalidAgenticScript:
+    except (InvalidAgenticScript, SnapshotChanged):
         raise
     except RuntimeError:
         voice_view = None
 
-    voice_profiles = []
-    try:
-        inventory = load_voice_inventory(_state_path(request, "voice_inventory_path"))
-        voice_profiles = _voice_profile_payloads(
-            request,
-            [
-                {
-                    **profile.model_dump(),
-                    "available": Path(profile.prompt_path).exists(),
-                }
-                for profile in inventory.profiles
-            ],
-        )
-    except RuntimeError:
-        pass
+    if voice_view is not None:
+        voice_profiles = _voice_profile_payloads(request, voice_view.voice_profiles)
+    else:
+        voice_profiles = _voice_profiles_without_casting(request)
+    legacy = _legacy_script_index(request, workspace) if not agentic else None
+    legacy_segments = legacy[0]["segments"] if legacy is not None else []
+    review = None if agentic else _character_review_payload(registry, legacy_segments)
+    if compact and review is not None:
+        unknown = review["unknown_script_segment_ids"]
+        review["unknown_script_segment_count"] = len(unknown)
+        review["unknown_script_segment_ids"] = unknown[:10]
+        assignments = [
+            {
+                key: row.get(key)
+                for key in (
+                    "speaker",
+                    "representative_text",
+                    "voice_profile_id",
+                    "sample_url",
+                )
+            }
+            for row in assignments
+        ]
+        voice_profiles = [
+            {
+                key: profile.get(key)
+                for key in ("profile_id", "display_name", "available", "sample_url")
+            }
+            for profile in voice_profiles
+        ]
     return {
         "project_id": workspace.project_id,
         "view_type": "characters",
         "available": True,
         "agentic": agentic,
-        "review_revision": production.agentic.global_review.revision
-        if agentic
-        else None,
-        "unresolved_segments": [
-            {
-                "segment_id": item.segment_id,
-                "text": item.text,
-                "tone_description": item.tone_description,
-            }
-            for item in production.segments
-            if item.speaker_kind == "unresolved"
-        ]
-        if agentic
-        else [],
-        "registry": registry,
+        "review_revision": (
+            production.agentic.global_review.revision if agentic else None
+        ),
+        "unresolved_segments": (
+            [
+                {
+                    "segment_id": item.segment_id,
+                    "text": item.text,
+                    "tone_description": item.tone_description,
+                }
+                for item in production.segments
+                if item.speaker_kind == "unresolved"
+            ]
+            if agentic
+            else []
+        ),
+        **({} if compact else {"registry": registry}),
         "characters": characters,
-        "script_speaker_keys": [] if agentic else _script_speaker_keys(workspace),
+        "script_speaker_keys": _script_speaker_keys(legacy_segments),
         "assignments": assignments,
         "voice_profiles": voice_profiles,
         "missing_voice_profile_ids": missing_voice_profile_ids,
         "script_artifact_path": script_artifact_path,
         "tts_generation_enabled": _tts_generation_enabled(request),
         "tts_generation_status": _tts_generation_status(request),
-        "review": None if agentic else _character_review_payload(workspace, registry),
+        "review": review,
     }
+
+
+def _voice_profiles_without_casting(request: Request) -> list[dict[str, Any]]:
+    try:
+        inventory = load_voice_inventory(_state_path(request, "voice_inventory_path"))
+    except RuntimeError:
+        return []
+    return _voice_profile_payloads(
+        request,
+        [
+            {**profile.model_dump(), "available": Path(profile.prompt_path).exists()}
+            for profile in inventory.profiles
+        ],
+    )
 
 
 def _sampling_view(request: Request) -> dict[str, Any]:
@@ -2093,11 +2576,247 @@ def _sampling_view(request: Request) -> dict[str, Any]:
     }
 
 
+def _agentic_script_index(
+    request: Request, workspace: Workspace
+) -> tuple[ProductionScript, ScriptIndex]:
+    def build() -> tuple[ProductionScript, ScriptIndex]:
+        production = _cached_production(request, workspace)
+        return production, ScriptIndex(
+            production.segments, review_issues=_review_uncertainties(production)
+        )
+
+    cache: RevisionCache[tuple[ProductionScript, ScriptIndex]] = (
+        request.app.state.script_indexes
+    )
+    return cache.read(_agentic_paths(workspace), build)
+
+
+def _legacy_script_index(
+    request: Request, workspace: Workspace
+) -> tuple[dict[str, Any], ScriptIndex] | None:
+    chunk_id = COMPLETE_SCRIPT_CHUNK_ID
+    scripts = (
+        workspace.script_artifact_path(chunk_id),
+        workspace.normalized_script_artifact_path(chunk_id),
+        workspace.key_reviewed_script_artifact_path(chunk_id),
+    )
+
+    def build() -> tuple[dict[str, Any], ScriptIndex] | None:
+        payload = _continuous_script_payload(workspace)
+        return (
+            (payload, ScriptIndex(payload["segments"])) if payload is not None else None
+        )
+
+    if not any(path.is_file() for path in scripts):
+        # Incomplete legacy projects may refer to arbitrary external chunk sources.
+        return build()
+    source = _source_path_from_manifest(workspace)
+    paths = (
+        *scripts,
+        workspace.script_validation_report_path(chunk_id),
+        workspace.source_manifest_path,
+        *((source,) if source is not None else ()),
+    )
+    cache = request.app.state.legacy_script_indexes
+    return cache.read(paths, build)
+
+
+def _review_uncertainties(production: ProductionScript) -> list[dict[str, Any]]:
+    artifact = production.agentic
+    return [
+        issue.model_dump()
+        for review in [
+            *(item.review.review for item in artifact.unit_reviews),
+            artifact.global_review.review,
+        ]
+        for issue in review.issues
+        if issue.resolution == "uncertain"
+    ]
+
+
+def _script_segment_range(
+    request: Request,
+    workspace: Workspace,
+    offset: int,
+    limit: int,
+    *,
+    segment_id: str | None,
+    synthesis: str | None,
+    speaker: str | None,
+    character_id: str | None,
+    age_stage: str | None,
+    speaker_kind: str | None,
+    query: str,
+    references: bool,
+    context: bool,
+    drafts: dict[tuple[str, str], DraftScriptSegment] | None = None,
+    from_position: int | None = None,
+) -> dict[str, Any]:
+    agentic = is_agentic_project(workspace)
+    legacy: dict[str, Any] | None = None
+    if agentic and _agentic_paths(workspace)[0].is_file():
+        production, index = _agentic_script_index(request, workspace)
+    else:
+        snapshot = _legacy_script_index(request, workspace)
+        if snapshot is None:
+            return _empty_view(
+                workspace.project_id,
+                "scripts",
+                "No script artifacts exist for this project.",
+            )
+        legacy, index = snapshot
+
+    positions = index.select(
+        segment_id=segment_id,
+        speaker=None if drafts else speaker,
+        character_id=character_id,
+        age_stage=age_stage,
+        speaker_kind=speaker_kind,
+        query="" if drafts else query,
+        spoken_only=references,
+    )
+    if drafts:
+        matches = []
+        needle = query.casefold().strip()
+        for position in positions:
+            row = index.rows[position]
+            chunk = (
+                row.chunk_id
+                or legacy.get("selected_chunk_id")
+                or legacy.get("chunk_id")
+            )
+            edit = drafts.get((chunk, row.segment_id))
+            shown_speaker = edit.speaker if edit else row.speaker
+            shown_text = edit.text if edit else row.text
+            if speaker and shown_speaker != speaker:
+                continue
+            if needle and not any(
+                needle in value.casefold()
+                for value in (row.segment_id, shown_speaker, shown_text)
+            ):
+                continue
+            matches.append(position)
+        positions = matches
+    if from_position is not None:
+        positions = positions[bisect_left(positions, from_position) :]
+    audio_index: AudioTakeIndex = request.app.state.audio_take_index
+    if synthesis:
+        positions = _synthesis_positions(
+            workspace, index, positions, synthesis, audio_index
+        )
+    rows = [index.rows[position] for position in positions[offset : offset + limit]]
+    segments = []
+    for row in rows:
+        if references:
+            segments.append(
+                {
+                    "segment_id": row.segment_id,
+                    "speaker": row.display_name,
+                    "text_preview": row.text[:100],
+                    "position": row.position,
+                    "chunk_id": row.chunk_id,
+                }
+            )
+        elif agentic:
+            following = index.next_spoken[row.position]
+            following_id = (
+                index.rows[following].segment_id if following is not None else None
+            )
+            segments.append(
+                {
+                    **row.segment.model_dump(exclude={"script"}),
+                    "position": row.position,
+                    "speaker": row.speaker,
+                    "text": row.text,
+                    "validation_status": "passed",
+                    "validation_errors": [],
+                    "next_segment_id": following_id,
+                }
+            )
+        else:
+            segments.append(
+                {
+                    **{
+                        key: value
+                        for key, value in row.segment.items()
+                        if key != "script"
+                    },
+                    "position": row.position,
+                }
+            )
+
+    result = {
+        "project_id": workspace.project_id,
+        "view_type": "scripts",
+        "available": True,
+        "agentic": agentic,
+        "offset": offset,
+        "count": len(positions),
+        "segment_count": len(index.rows),
+        "segments": (
+            segments
+            if references
+            else _segments_with_audio_takes(
+                workspace, segments, audio_index=audio_index
+            )
+        ),
+    }
+    if not references and agentic:
+        result["review_revision"] = production.agentic.global_review.revision
+    if context and not references:
+        missing = _stage3_missing_inputs(workspace)
+        result.update(
+            {
+                "speaker_options": []
+                if agentic
+                else _speaker_options_payload(workspace),
+                "speaker_filter_options": list(index.speaker_labels),
+                "first_chunk_id": index.rows[0].chunk_id if index.rows else None,
+                "speaker_labels": index.speaker_labels,
+                "stage3_enabled": not missing,
+                "stage3_missing_inputs": missing,
+            }
+        )
+        if agentic:
+            result.update(
+                {
+                    "chunk_id": COMPLETE_SCRIPT_CHUNK_ID,
+                    "selected_chunk_id": COMPLETE_SCRIPT_CHUNK_ID,
+                    "script_source": "agentic",
+                    "validation_report": production.agentic.validation.model_dump(),
+                    "artifact": {
+                        "characters": [
+                            item.model_dump(
+                                include={"character_id", "name", "default_age"}
+                            )
+                            for item in production.agentic.characters
+                        ]
+                    },
+                    "review_uncertainty_count": len(index.review_issues),
+                }
+            )
+        else:
+            result.update(
+                {
+                    key: legacy.get(key)
+                    for key in (
+                        "chunk_id",
+                        "selected_chunk_id",
+                        "script_source",
+                        "validation_report",
+                    )
+                }
+            )
+    return result
+
+
 def _scripts_view(
     workspace: Workspace,
     chunk_id: str | None,
+    *,
+    request: Request | None = None,
 ) -> dict[str, Any]:
-    continuous_payload = _continuous_script_payload(workspace)
+    continuous_payload = _continuous_script_payload(workspace, request=request)
     if continuous_payload is None:
         return _empty_view(
             workspace.project_id,
@@ -2121,15 +2840,7 @@ def _scripts_view(
         "requested_chunk_id": chunk_id,
         "script_options": _script_options(workspace),
         "speaker_options": [] if agentic else _speaker_options_payload(workspace),
-        "speaker_filter_options": (
-            list(
-                dict.fromkeys(
-                    item["speaker"] for item in continuous_payload["segments"]
-                )
-            )
-            if agentic
-            else _script_speaker_keys(workspace)
-        ),
+        "speaker_filter_options": _script_speaker_keys(continuous_payload["segments"]),
         "stage3_enabled": not stage3_missing_inputs,
         "stage3_missing_inputs": stage3_missing_inputs,
         **continuous_payload,
@@ -2162,13 +2873,10 @@ def _stage3_missing_inputs(workspace: Workspace) -> list[str]:
     return missing
 
 
-def _script_speaker_keys(workspace: Workspace) -> list[str]:
-    continuous = _continuous_script_payload(workspace)
-    if continuous is None:
-        return []
+def _script_speaker_keys(segments: list[dict[str, Any]]) -> list[str]:
     seen: set[str] = set()
     keys = []
-    for segment in continuous.get("segments", []):
+    for segment in segments:
         speaker = segment.get("speaker")
         if isinstance(speaker, str) and speaker and speaker not in seen:
             seen.add(speaker)
@@ -2177,8 +2885,8 @@ def _script_speaker_keys(workspace: Workspace) -> list[str]:
 
 
 def _character_review_payload(
-    workspace: Workspace,
     registry: dict[str, Any],
+    segments: list[dict[str, Any]],
 ) -> dict[str, Any]:
     characters = registry.get("characters", [])
     alias_owners: dict[str, list[str]] = {}
@@ -2201,14 +2909,11 @@ def _character_review_payload(
         for alias, character_ids in alias_owners.items()
         if len(set(character_ids)) > 1
     ]
-    continuous = _continuous_script_payload(workspace)
-    unknown_segment_ids = []
-    if continuous is not None:
-        unknown_segment_ids = [
-            segment["segment_id"]
-            for segment in continuous.get("segments", [])
-            if segment.get("speaker") == "unknown_speaker"
-        ]
+    unknown_segment_ids = [
+        segment["segment_id"]
+        for segment in segments
+        if segment.get("speaker") == "unknown_speaker"
+    ]
     return {
         "conflicts": conflicts,
         "unknown_script_segment_ids": unknown_segment_ids,
@@ -2236,10 +2941,16 @@ def get_script_payload(workspace: Workspace, chunk_id: str) -> dict[str, Any]:
     }
 
 
-def _continuous_script_payload(workspace: Workspace) -> dict[str, Any] | None:
+def _continuous_script_payload(
+    workspace: Workspace, *, request: Request | None = None
+) -> dict[str, Any] | None:
     for artifact_path in _preferred_complete_script_paths(workspace):
         if artifact_path.name == ARTIFACT_FILENAME:
-            production = read_production_script(artifact_path, workspace.project_id)
+            production = (
+                _cached_production(request, workspace)
+                if request is not None
+                else read_production_script(artifact_path, workspace.project_id)
+            )
             artifact = production.agentic
             report = artifact.validation.model_dump()
             return {
@@ -2517,14 +3228,35 @@ def _script_segments_with_validation(
 def _segments_with_audio_takes(
     workspace: Workspace,
     segments: list[dict[str, Any]],
+    *,
+    audio_index: AudioTakeIndex | None = None,
 ) -> list[dict[str, Any]]:
+    if audio_index is not None:
+        markers = (
+            workspace.voice_assignments_path,
+            workspace.audio_take_selections_path,
+        )
+        for _ in range(3):
+            revision = tuple(file_revision(path) for path in markers)
+            result = _merge_audio_take_metadata(
+                workspace,
+                segments,
+                audio_index.selections(workspace),
+                audio_index.assignments(workspace),
+                lambda segment_id: audio_index.takes(workspace, segment_id),
+                lambda segment_id: audio_index.effect(workspace, segment_id),
+            )
+            if revision == tuple(file_revision(path) for path in markers):
+                return result
+        raise SnapshotChanged(
+            "Audio selections changed during loading. Retry the request."
+        )
+
     takes_by_segment = list_audio_takes(
-        workspace.project_id,
-        workspace_root=workspace.root,
+        workspace.project_id, workspace_root=workspace.root
     )
-    selected_take_numbers = selected_audio_take_numbers(
-        workspace.project_id,
-        workspace_root=workspace.root,
+    selected = selected_audio_take_numbers(
+        workspace.project_id, workspace_root=workspace.root
     )
     assigned_profiles: dict[str, str | None] | None = None
     if workspace.voice_assignments_path.exists():
@@ -2535,45 +3267,135 @@ def _segments_with_audio_takes(
                 for assignment in assignment_payload.get("assignments", [])
             }
         except (OSError, ValueError):
-            assigned_profiles = None
+            pass
+    return _merge_audio_take_metadata(
+        workspace,
+        segments,
+        selected,
+        assigned_profiles,
+        lambda segment_id: takes_by_segment.get(segment_id, []),
+        lambda segment_id: load_segment_audio_effect(workspace, segment_id),
+    )
+
+
+def _current_takes(
+    historical_takes: list[AudioTakeManifest],
+    speaker: str,
+    text: str,
+    assigned_profiles: dict[str, str | None] | None,
+    selected_take_number: int | None,
+) -> tuple[list[AudioTakeManifest], int | None, str]:
+    assigned_profile = (
+        assigned_profiles.get(speaker) if assigned_profiles is not None else None
+    )
+    takes = [
+        take
+        for take in historical_takes
+        if take.speaker == speaker
+        and take.text == text
+        and (
+            assigned_profiles is None
+            or (bool(assigned_profile) and take.voice_profile_id == assigned_profile)
+        )
+    ]
+    if selected_take_number not in (None, 0) and not any(
+        take.take_number == selected_take_number for take in takes
+    ):
+        selected_take_number = None
+    if selected_take_number is None and any(take.take_number == 1 for take in takes):
+        selected_take_number = 1
+    status = (
+        "rejected"
+        if selected_take_number == 0
+        else "ready"
+        if selected_take_number
+        else "stale"
+        if historical_takes and not takes
+        else "missing"
+    )
+    return takes, selected_take_number, status
+
+
+def _synthesis_positions(
+    workspace: Workspace,
+    scripts: ScriptIndex,
+    positions: list[int] | range,
+    status: str,
+    audio_index: AudioTakeIndex,
+) -> list[int]:
+    # Status queries need the full candidate count. Skip the per-segment
+    # filesystem calls entirely for segments with no take directory.
+    markers = (
+        workspace.voice_assignments_path,
+        workspace.audio_take_selections_path,
+        workspace.audio_takes_dir,
+    )
+    for _ in range(3):
+        revision = tuple(file_revision(path) for path in markers)
+        with_takes = audio_index.segments_with_take_directories(workspace)
+        selected = audio_index.selections(workspace)
+        assigned = audio_index.assignments(workspace)
+        matches = []
+        for position in positions:
+            row = scripts.rows[position]
+            if row.speaker_kind == "formatting":
+                continue
+            selection = selected.get(row.segment_id)
+            if selection == 0:
+                current_status = "rejected"
+            elif row.segment_id not in with_takes:
+                current_status = "missing"
+            else:
+                _, _, current_status = _current_takes(
+                    audio_index.takes(workspace, row.segment_id),
+                    row.speaker,
+                    row.text,
+                    assigned,
+                    selection,
+                )
+            if current_status == status:
+                matches.append(position)
+        if revision == tuple(file_revision(path) for path in markers):
+            return matches
+    raise SnapshotChanged(
+        "Audio selections changed during filtering. Retry the request."
+    )
+
+
+def _merge_audio_take_metadata(
+    workspace: Workspace,
+    segments: list[dict[str, Any]],
+    selected_take_numbers: dict[str, int],
+    assigned_profiles: dict[str, str | None] | None,
+    get_takes: Callable[[str], list[AudioTakeManifest]],
+    get_effect: Callable[[str], SegmentAudioEffect | None],
+) -> list[dict[str, Any]]:
     output = []
     for segment in segments:
         segment_id = str(segment.get("segment_id", ""))
         speaker = str(segment.get("speaker", ""))
         text = str(segment.get("text", ""))
-        historical_takes = takes_by_segment.get(segment_id, [])
-        assigned_profile = (
-            assigned_profiles.get(speaker) if assigned_profiles is not None else None
+        historical_takes = get_takes(segment_id)
+        takes, selected_take_number, synthesis_status = _current_takes(
+            historical_takes,
+            speaker,
+            text,
+            assigned_profiles,
+            selected_take_numbers.get(segment_id),
         )
-        takes = [
-            take
-            for take in historical_takes
-            if take.speaker == speaker
-            and take.text == text
-            and (
-                assigned_profiles is None
-                or (
-                    bool(assigned_profile) and take.voice_profile_id == assigned_profile
-                )
-            )
-        ]
-        selected_take_number = selected_take_numbers.get(segment_id)
-        if selected_take_number not in (None, 0) and not any(
-            take.take_number == selected_take_number for take in takes
-        ):
-            selected_take_number = None
-        if selected_take_number is None and any(
-            take.take_number == 1 for take in takes
-        ):
-            selected_take_number = 1
         output.append(
             {
                 **segment,
-                "audio_effect": load_segment_audio_effect(workspace, segment_id),
+                "audio_effect": get_effect(segment_id),
                 "audio_takes": [
                     {
                         "take_number": take.take_number,
-                        "audio_url": _audio_url(workspace, take.output_path),
+                        "audio_url": _audio_url(
+                            workspace,
+                            str(
+                                workspace.audio_take_path(segment_id, take.take_number)
+                            ),
+                        ),
                         "selected": take.take_number == selected_take_number,
                         "voice_profile_id": take.voice_profile_id,
                     }
@@ -2581,6 +3403,7 @@ def _segments_with_audio_takes(
                 ],
                 "stale_audio_take_count": len(historical_takes) - len(takes),
                 "take_rejected": selected_take_number == 0,
+                "synthesis_status": synthesis_status,
             }
         )
     return output
@@ -2594,14 +3417,21 @@ BACKGROUND_MUSIC_EXTENSIONS = frozenset({".wav", ".flac", ".m4a", ".mp3", ".ogg"
 DEFAULT_NARRATION_MUSIC_BALANCE = 50
 
 
-def _concat_view(request: Request, workspace: Workspace) -> dict[str, Any]:
-    scripts = _scripts_view(workspace, None)
-    if not scripts.get("available"):
-        return _empty_view(
-            workspace.project_id,
-            "concat",
-            "A complete script is required before final audio can be assembled.",
-        )
+def _concat_view(
+    request: Request, workspace: Workspace, *, compact: bool = False
+) -> dict[str, Any]:
+    if is_agentic_project(workspace) and _agentic_paths(workspace)[0].is_file():
+        _, index = _agentic_script_index(request, workspace)
+    else:
+        snapshot = _legacy_script_index(request, workspace)
+        if snapshot is None:
+            return _empty_view(
+                workspace.project_id,
+                "concat",
+                "A complete script is required before final audio can be assembled.",
+            )
+        _, index = snapshot
+    spoken = index.select(spoken_only=True)
 
     final_manifest = None
     if workspace.final_audiobook_manifest_path.exists():
@@ -2610,25 +3440,58 @@ def _concat_view(request: Request, workspace: Workspace) -> dict[str, Any]:
         except (OSError, ValueError):
             final_manifest = None
     saved_settings = _load_concat_settings(workspace)
+    settings = saved_settings.model_dump(mode="json") if saved_settings else None
+    positions = list(spoken)
+    if compact:
+        keep = {positions[0]} if positions else set()
+        if settings:
+            spoken_positions = set(positions)
+
+            def resolve(reference: dict[str, Any], id_key: str, index_key: str) -> None:
+                position = next(
+                    (
+                        item
+                        for item in index.by_id.get(reference.get(id_key), ())
+                        if item in spoken_positions
+                    ),
+                    None,
+                )
+                old_index = reference.get(index_key)
+                if (
+                    position is None
+                    and isinstance(old_index, int)
+                    and 0 <= old_index < len(positions)
+                ):
+                    position = positions[old_index]
+                if position is not None:
+                    keep.add(position)
+                    reference[id_key] = index.rows[position].segment_id
+
+            for item in settings["background_music_ranges"]:
+                resolve(item, "start_segment_id", "start_script_index")
+                resolve(item, "end_segment_id", "end_script_index")
+            for item in settings["script_pause_overrides"]:
+                resolve(item, "after_segment_id", "after_script_index")
+        positions = sorted(keep)
     return {
         "project_id": workspace.project_id,
         "view_type": "concat",
         "available": True,
+        "segment_count": len(spoken),
         "segments": [
             {
-                "segment_id": segment["segment_id"],
-                "speaker": segment.get("display_name") or segment["speaker"],
-                "text_preview": segment["text"][:72],
+                "segment_id": row.segment_id,
+                "speaker": row.display_name,
+                "text_preview": row.text[:72],
+                **({"position": row.position} if compact else {}),
             }
-            for segment in scripts.get("segments", [])
-            if segment.get("speaker_kind") != "formatting"
+            for position in positions
+            for row in [index.rows[position]]
         ],
         "background_music_files": _background_music_files(request),
         "default_inter_script_pause_seconds": 0.5,
         "default_narration_music_balance": DEFAULT_NARRATION_MUSIC_BALANCE,
-        "saved_settings": (
-            saved_settings.model_dump(mode="json") if saved_settings else None
-        ),
+        "saved_settings": settings,
         "final_audiobook_url": (
             _audio_url(workspace, str(workspace.final_audiobook_path))
             if workspace.final_audiobook_path.exists()

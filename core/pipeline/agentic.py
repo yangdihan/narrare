@@ -5,10 +5,12 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
+from filelock import FileLock
 from pydantic import TypeAdapter
 
 from core.ir.agentic import (
     ARTIFACT_FILENAME,
+    ARTIFACT_LOCK_FILENAME,
     CHECKPOINT_DIR,
     SOURCE_FILENAME,
     build_segments,
@@ -284,19 +286,20 @@ class AgenticProject:
         )
 
     def publish(self) -> AgenticArtifact:
-        if self.artifact_path.exists():
-            published = read_artifact(self.artifact_path, self.directory.name)
-            if any(
-                issue.finding == HUMAN_EDIT
-                for unit in published.unit_reviews
-                for issue in unit.review.review.issues
-            ):
-                raise ValueError(
-                    "Published Script has human edits. Use a separate project for a new Skill publication."
-                )
-        artifact = self.candidate()
-        write_json_atomic(self.artifact_path, artifact)
-        return artifact
+        with FileLock(self.directory / ARTIFACT_LOCK_FILENAME):
+            if self.artifact_path.exists():
+                published = read_artifact(self.artifact_path, self.directory.name)
+                if any(
+                    issue.finding == HUMAN_EDIT
+                    for unit in published.unit_reviews
+                    for issue in unit.review.review.issues
+                ):
+                    raise ValueError(
+                        "Published Script has human edits. Use a separate project for a new Skill publication."
+                    )
+            artifact = self.candidate()
+            write_json_atomic(self.artifact_path, artifact)
+            return artifact
 
     def status(self) -> dict[str, object]:
         units = []

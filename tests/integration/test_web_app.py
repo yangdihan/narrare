@@ -1,5 +1,6 @@
 import json
 import math
+import re
 import threading
 import time
 from datetime import UTC, datetime
@@ -105,7 +106,7 @@ def test_web_template_keeps_actions_panel_owned() -> None:
     assert 'id="generate-all-button"' in template
     assert 'id="play-all-button"' in template
     assert 'id="global-audio-player"' in template
-    assert "app.js?v=agentic-roles-4" in template
+    assert re.search(r'/static/app\.js\?v=[\w-]+"', template)
     assert "chunk it" in script
     assert "overview chunks" in script
     assert "feed to LLM" in script

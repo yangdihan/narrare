@@ -20,6 +20,7 @@ from core.models.voice import (
 )
 from core.pipeline.qwen_tts import qwen_delete_readiness_report
 from core.pipeline.script_artifact_selection import (
+    ProductionScript,
     is_agentic_project,
     read_production_script,
     select_script_artifact_path,
@@ -63,18 +64,47 @@ def build_voice_assignment_artifact(
     workspace_root: str | Path = "data/interim",
     script_artifact_path: str | Path | None = None,
     persist: bool = True,
+    templates: tuple[VoiceAssignment, ...] | None = None,
 ) -> VoiceAssignmentArtifact:
     workspace = Workspace(project_id, root=workspace_root)
     script_path = _select_script_artifact_path(workspace, script_artifact_path)
-    script = read_production_script(script_path, project_id)
+    if templates is None:
+        script = read_production_script(script_path, project_id)
+        templates = build_voice_assignment_templates(workspace, script)
     existing = _read_assignments(workspace)
-    previous = (
-        {assignment.speaker: assignment for assignment in existing.assignments}
-        if existing
-        else {}
-    )
-    summaries = _character_summaries(workspace)
+    previous = {row.speaker: row for row in existing.assignments} if existing else {}
+    assignments = []
+    for template in templates:
+        prior = previous.get(template.speaker)
+        assignments.append(
+            template.model_copy(
+                update={
+                    "voice_profile_id": prior.voice_profile_id,
+                    "sample_take_path": prior.sample_take_path,
+                    "confirmed": prior.confirmed,
+                }
+            )
+            if prior
+            else template
+        )
     now = datetime.now(timezone.utc)
+    artifact = VoiceAssignmentArtifact(
+        project_id=project_id,
+        script_artifact_path=str(script_path),
+        created_at=existing.created_at if existing else now,
+        updated_at=now,
+        assignments=assignments,
+    )
+    if persist:
+        write_json_atomic(workspace.voice_assignments_path, artifact)
+    return artifact
+
+
+def build_voice_assignment_templates(
+    workspace: Workspace, script: ProductionScript
+) -> tuple[VoiceAssignment, ...]:
+    """Select casting rows and representative lines independently of saved voices."""
+    summaries = _character_summaries(workspace)
     assignments = []
     candidates: dict[str, list[ScriptSegment]] = {}
     for segment in script.segments:
@@ -95,14 +125,12 @@ def build_voice_assignment_artifact(
         if speaker == "narrator" and not pool and not script.agentic:
             pool = script.segments
         representative = _representative_segment(pool)
-        old = previous.get(speaker)
         metadata = (
             representative if isinstance(representative, AgenticScriptSegment) else None
         )
         assignments.append(
             VoiceAssignment(
                 speaker=speaker,
-                voice_profile_id=old.voice_profile_id if old else None,
                 representative_segment_id=representative.segment_id
                 if representative
                 else None,
@@ -118,20 +146,9 @@ def build_voice_assignment_artifact(
                     metadata.character_id if metadata else "",
                     summaries.get(speaker),
                 ),
-                sample_take_path=old.sample_take_path if old else None,
-                confirmed=old.confirmed if old else False,
             )
         )
-    artifact = VoiceAssignmentArtifact(
-        project_id=project_id,
-        script_artifact_path=str(script_path),
-        created_at=existing.created_at if existing else now,
-        updated_at=now,
-        assignments=assignments,
-    )
-    if persist:
-        write_json_atomic(workspace.voice_assignments_path, artifact)
-    return artifact
+    return tuple(assignments)
 
 
 def build_voice_assignment_view(
@@ -139,11 +156,12 @@ def build_voice_assignment_view(
     *,
     workspace_root: str | Path = "data/interim",
     voice_inventory_path: str | Path = "data/voices/qwen/voice_profiles.json",
+    agentic_assignments: VoiceAssignmentArtifact | None = None,
 ) -> VoiceAssignmentView:
     workspace = Workspace(project_id, root=workspace_root)
     script_path = _select_script_artifact_path(workspace, None)
     if is_agentic_project(workspace):
-        assignments = build_voice_assignment_artifact(
+        assignments = agentic_assignments or build_voice_assignment_artifact(
             project_id,
             workspace_root=workspace_root,
             script_artifact_path=script_path,
@@ -198,43 +216,48 @@ def save_voice_assignments(
     workspace_root: str | Path = "data/interim",
 ) -> VoiceAssignmentArtifact:
     workspace = Workspace(project_id, root=workspace_root)
-    agentic = is_agentic_project(workspace)
-    artifact = build_voice_assignment_artifact(
-        project_id,
-        workspace_root=workspace_root,
-        persist=False,
-    )
-    if agentic and voice_profile_by_speaker.keys() - {
-        item.speaker for item in artifact.assignments
-    }:
-        raise RuntimeError(
-            "voice assignment refers to a character/age absent from the script"
+    if not workspace.project_root.is_dir():
+        raise RuntimeError("script artifact not found")
+    with FileLock(workspace.project_root / ".voice-assignments.lock"):
+        agentic = is_agentic_project(workspace)
+        artifact = build_voice_assignment_artifact(
+            project_id,
+            workspace_root=workspace_root,
+            persist=False,
         )
-    assignments = []
-    for assignment in artifact.assignments:
-        previous = assignment.voice_profile_id if agentic else None
-        profile_id = voice_profile_by_speaker.get(assignment.speaker, previous) or None
-        assignments.append(
-            assignment.model_copy(
-                update={
-                    "voice_profile_id": profile_id,
-                    "confirmed": bool(profile_id),
-                    "sample_take_path": (
-                        assignment.sample_take_path
-                        if not agentic or profile_id == assignment.voice_profile_id
-                        else None
-                    ),
-                }
+        if agentic and voice_profile_by_speaker.keys() - {
+            item.speaker for item in artifact.assignments
+        }:
+            raise RuntimeError(
+                "voice assignment refers to a character/age absent from the script"
             )
+        assignments = []
+        for assignment in artifact.assignments:
+            previous = assignment.voice_profile_id if agentic else None
+            profile_id = (
+                voice_profile_by_speaker.get(assignment.speaker, previous) or None
+            )
+            assignments.append(
+                assignment.model_copy(
+                    update={
+                        "voice_profile_id": profile_id,
+                        "confirmed": bool(profile_id),
+                        "sample_take_path": (
+                            assignment.sample_take_path
+                            if not agentic or profile_id == assignment.voice_profile_id
+                            else None
+                        ),
+                    }
+                )
+            )
+        updated = artifact.model_copy(
+            update={
+                "updated_at": datetime.now(timezone.utc),
+                "assignments": assignments,
+            }
         )
-    updated = artifact.model_copy(
-        update={
-            "updated_at": datetime.now(timezone.utc),
-            "assignments": assignments,
-        }
-    )
-    write_json_atomic(workspace.voice_assignments_path, updated)
-    return updated
+        write_json_atomic(workspace.voice_assignments_path, updated)
+        return updated
 
 
 def generate_voice_sample(
