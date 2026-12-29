@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 
 from core.models.voice import VoiceInventoryArtifact, VoiceProfile
-from storage.json_store import write_json
+from storage.json_store import write_json_atomic
 
 VOICE_ROOT = Path("data/voices/qwen")
 VOICE_INVENTORY_PATH = VOICE_ROOT / "voice_profiles.json"
@@ -58,7 +58,7 @@ def import_qwen_voice_assets(
         voice_root=str(root),
         profiles=profiles,
     )
-    write_json(root / "voice_profiles.json", artifact)
+    write_json_atomic(root / "voice_profiles.json", artifact)
     return artifact
 
 

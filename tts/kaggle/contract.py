@@ -52,6 +52,16 @@ class Reference(BaseModel):
     language: str
 
 
+class Resource(BaseModel):
+    base: str = Field(pattern=r"^[\w-]+/[\w-]+$")
+    version: int = Field(gt=0)
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+    @property
+    def ref(self) -> str:
+        return f"{self.base}/{self.version}"
+
+
 class Manifest(BaseModel):
     schema_version: Literal[1] = 1
     job_id: str = Field(pattern=r"^[a-f0-9]{32}$")
@@ -66,6 +76,30 @@ class Manifest(BaseModel):
     dataset_slug: str | None = None
     reference: Reference | None = None
     parameters: dict[str, int | float | bool] = Field(default_factory=dict)
+    voice_library: Resource | None = None
+    model_resource: Resource | None = None
+    gpu_workers: Literal[1, 2] = 1
+    allow_model_download: bool = True
+
+    def serialized(self) -> str:
+        # Keep the original wire digest for jobs prepared before persistent inputs.
+        legacy = (
+            not (self.voice_library or self.model_resource)
+            and self.allow_model_download
+            and self.gpu_workers == 1
+        )
+        return self.model_dump_json(
+            exclude=(
+                {
+                    "voice_library",
+                    "model_resource",
+                    "gpu_workers",
+                    "allow_model_download",
+                }
+                if legacy
+                else None
+            )
+        )
 
 
 class SegmentResult(BaseModel):
@@ -106,6 +140,17 @@ class Batch(BaseModel):
     dataset_verified: bool = False
     error: str | None = None
     failure_phase: str | None = None
+    submitted_at: datetime | None = None
+    running_at: datetime | None = None
+
+    def recovery_state(self) -> str | None:
+        if self.failure_phase == "importing":
+            return "downloading"
+        if self.failure_phase in {"submitted", "queued", "running", "downloading"}:
+            return self.failure_phase
+        if self.failure_phase == "submitting" and not self.submitted_version:
+            return "submitting"
+        return None
 
 
 class Job(BaseModel):
@@ -123,6 +168,10 @@ class Job(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     script_path: str | None = None
     transfer_files: list[str] = Field(default_factory=list)
+    segment_states: dict[
+        str, Literal["completed", "pending", "failed", "cancelled", "lost"]
+    ] = Field(default_factory=dict)
+    pause_after_batch: bool = False
 
     def kernel_slug(self, batch: Batch) -> str:
         return f"narrare-{self.job_id}-{batch.manifest.batch_index}"

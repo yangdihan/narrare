@@ -111,11 +111,13 @@ def _save_and_run(api: Any, folder: Path, ref: str, accelerator: str) -> Any:
     request.language = "python"
     request.kernel_type = "script"
     request.is_private = True
-    request.enable_gpu = True
+    request.enable_gpu = metadata.get("enable_gpu", True)
     request.enable_internet = True
-    request.machine_shape = accelerator
+    if request.enable_gpu:
+        request.machine_shape = accelerator
     request.dataset_data_sources = metadata["dataset_sources"]
-    request.session_timeout_seconds = 10800
+    request.kernel_data_sources = metadata.get("kernel_sources", [])
+    request.session_timeout_seconds = metadata.get("session_timeout_seconds", 10800)
     # Leaving the mode and image selection unspecified delivered a CPU image
     # even when Kaggle recorded the requested T4 machine shape.
     request.kernel_execution_type = KernelExecutionType.SAVE_AND_RUN_ALL
@@ -140,6 +142,39 @@ def _dispatch(api: Any, owner: str, command: dict[str, Any]) -> Any:
         if response is None or response.error:
             raise _safe_error("dataset creation", response.error if response else "")
         return None
+    if op == "version_dataset":
+        if _dataset_info(api, ref) != {
+            "private": True,
+            "status": "ready",
+            "version": command["previous"],
+        }:
+            raise KaggleError("The private dataset changed before synchronization.")
+        response = api.dataset_create_version(
+            command["folder"],
+            command["notes"],
+            quiet=True,
+            convert_to_csv=False,
+            delete_old_versions=False,
+        )
+        if response is None or response.error:
+            raise _safe_error("dataset versioning", response.error if response else "")
+        return None
+    if op == "dataset_manifest":
+        base = ref.rsplit("/", 1)[0]
+        if not _dataset_info(api, base):
+            raise KaggleError("Private dataset is missing.", code=404)
+        with TemporaryDirectory() as temporary:
+            api.dataset_download_file(
+                ref, "narrare-library.json", temporary, force=True, quiet=True
+            )
+            return json.loads((Path(temporary) / "narrare-library.json").read_bytes())
+    if op == "download_dataset":
+        if not _dataset_info(api, ref.rsplit("/", 1)[0]):
+            raise KaggleError("Private dataset is missing.", code=404)
+        api.dataset_download_files(
+            ref, command["folder"], force=True, quiet=True, unzip=True
+        )
+        return None
     if op == "submit":
         response = _save_and_run(
             api, Path(command["folder"]), ref, command["accelerator"]
@@ -149,8 +184,12 @@ def _dispatch(api: Any, owner: str, command: dict[str, Any]) -> Any:
         if (
             response.invalid_dataset_sources
             or response.invalid_model_sources
+            or getattr(response, "invalid_kernel_sources", None)
             or not response.version_number
-            or (response.ref and response.ref.lower() != ref.lower())
+            or (
+                response.ref
+                and response.ref.removeprefix("/code/").lower() != ref.lower()
+            )
         ):
             raise KaggleError(
                 "Kaggle did not confirm the expected notebook and attachments."
@@ -170,7 +209,7 @@ def _dispatch(api: Any, owner: str, command: dict[str, Any]) -> Any:
             ).hexdigest()
             if (
                 not metadata["is_private"]
-                or not metadata["enable_gpu"]
+                or bool(metadata["enable_gpu"]) != command.get("enable_gpu", True)
                 or metadata["id"].lower() != ref.rsplit("/", 1)[0].lower()
                 or digest != command["source_sha256"]
             ):
@@ -202,6 +241,12 @@ def _dispatch(api: Any, owner: str, command: dict[str, Any]) -> Any:
                 "Kaggle did not return the requested version's result archive."
             )
         return None
+    if op == "model_manifest":
+        with TemporaryDirectory() as temporary:
+            api.kernels_output(
+                ref, temporary, file_pattern=r"^narrare-model\.json$", quiet=True
+            )
+            return json.loads((Path(temporary) / "narrare-model.json").read_bytes())
     if op == "logs":
         log = api.kernels_logs(ref)
         token = api.get_config_value("token")

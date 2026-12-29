@@ -46,6 +46,7 @@ from tts.kaggle.contract import (
     Job,
     Manifest,
     Reference,
+    Resource,
     Segment,
     SegmentResult,
     TERMINAL_STATES,
@@ -57,6 +58,8 @@ from tts.kaggle.inventory import (
     inventory_profiles,
     metadata_files,
 )
+from tts.kaggle.library import VoiceLibrary, canonical_json, digest_bytes
+from tts.kaggle.models import ModelResources, model_spec
 from tts.kaggle.transport import (
     dataset_slug,
     manifest_json,
@@ -84,6 +87,8 @@ class KaggleJobs:
         self.inventory = inventory
         self.root = workspace.audio_dir / "kaggle"
         self.client = client or KaggleClient()
+        self.voice_library = VoiceLibrary(inventory, self.client)
+        self.models = ModelResources(inventory, self.client)
 
     def get(self, job_id: str) -> Job:
         if not SAFE_ID.fullmatch(job_id):
@@ -129,6 +134,7 @@ class KaggleJobs:
                 {
                     "index": index,
                     "status": batch.state,
+                    "recoverable": batch.recovery_state() is not None,
                     "error": batch.error,
                     "execution": (
                         f"{job.owner}/{job.kernel_slug(batch)}/{batch.submitted_version}"
@@ -136,10 +142,24 @@ class KaggleJobs:
                         else None
                     ),
                     "private_voice_dataset": (
-                        f"{job.owner}/{batch.manifest.dataset_slug}"
-                        if job.owner
-                        and batch.dataset_verified
-                        and batch.manifest.dataset_slug
+                        batch.manifest.voice_library.ref
+                        if batch.manifest.voice_library
+                        else (
+                            f"{job.owner}/{batch.manifest.dataset_slug}"
+                            if job.owner
+                            and batch.dataset_verified
+                            and batch.manifest.dataset_slug
+                            else None
+                        )
+                    ),
+                    "model_resource": (
+                        batch.manifest.model_resource.ref
+                        if batch.manifest.model_resource
+                        else None
+                    ),
+                    "queue_seconds_observed": (
+                        (batch.running_at - batch.submitted_at).total_seconds()
+                        if batch.running_at and batch.submitted_at
                         else None
                     ),
                     "runtime": result.runtime if result else None,
@@ -153,8 +173,18 @@ class KaggleJobs:
         voices = []
         if any(batch.manifest.purpose == "validation" for batch in job.batches):
             inventory = compatibility_inventory(self.inventory)
+            index = job.batches[0].manifest.model_id == INDEX_MODEL_ID
+            assets = {
+                asset.voice_id: asset
+                for batch in job.batches
+                for asset in batch.manifest.assets
+            }
             for voice in inventory["profiles"]:
                 voice_id = voice["voice_id"]
+                if index and voice_id in assets:
+                    voice["qwen_prompt_sha256"] = voice["sha256"]
+                    voice["sha256"] = assets[voice_id].sha256
+                    voice["asset_type"] = "reference_audio"
                 tests = [
                     item
                     for segment, item in results.items()
@@ -199,6 +229,7 @@ class KaggleJobs:
             "batches": batches,
             "voices": voices,
             "imported": job.imported,
+            "segment_states": job.segment_states,
             "failures": job.failures,
             "warnings": job.warnings,
             "remote_audio_generated": any(
@@ -218,7 +249,12 @@ class KaggleJobs:
         only_missing: bool = True,
         segment_ids: set[str] | None = None,
         batch_size: int = 40,
+        batch_plan: list[list[str]] | None = None,
         engine: Literal["index", "qwen"] = "qwen",
+        gpu_workers: Literal[1, 2] = 2,
+        allow_model_download: bool = False,
+        legacy_snapshot: bool = False,
+        previous: Job | None = None,
     ) -> Job:
         script, targets = plan_audio_takes(
             self.workspace,
@@ -242,33 +278,87 @@ class KaggleJobs:
                     tone_description=annotated.tone_description if annotated else None,
                 )
             )
+        planned_batches = None
+        if batch_plan is not None:
+            target_by_id = {segment.segment_id: segment for segment in segments}
+            planned_ids = [segment_id for group in batch_plan for segment_id in group]
+            if len(planned_ids) != len(set(planned_ids)):
+                raise ValueError("batch plan contains duplicate segment IDs")
+            if not target_by_id.keys() <= set(planned_ids):
+                raise ValueError("batch plan does not cover every requested segment")
+            planned_batches = [
+                [
+                    target_by_id[segment_id]
+                    for segment_id in group
+                    if segment_id in target_by_id
+                ]
+                for group in batch_plan
+            ]
+            planned_batches = [batch for batch in planned_batches if batch]
         return self._prepare(
             "synthesis",
             segments,
             batch_size=batch_size,
+            planned_batches=planned_batches,
             script_path=str(script),
             regenerate_requested=not only_missing,
             engine=engine,
+            gpu_workers=gpu_workers,
+            allow_model_download=allow_model_download,
+            persistent=not legacy_snapshot,
+            previous=previous,
         )
 
     def prepare_bootstrap(self) -> Job:
         return self._prepare("bootstrap", [], batch_size=1)
 
-    def prepare_validation(self, voices: list[str] | None) -> Job:
+    def prepare_validation(
+        self,
+        voices: list[str] | None,
+        *,
+        engine: Literal["index", "qwen"] = "qwen",
+        persistent: bool = False,
+    ) -> Job:
         reports = compatibility_inventory(self.inventory)
+        published = (
+            self.voice_library.read().manifest.get("voices", {}) if persistent else {}
+        )
+        if persistent and not published:
+            raise ValueError(
+                "Synchronize the shared private voice library before validation."
+            )
         chosen = (
             set(voices)
             if voices is not None
-            else {item["voice_id"] for item in reports["profiles"]}
+            else (
+                set(published)
+                if persistent
+                else {item["voice_id"] for item in reports["profiles"]}
+            )
         )
         known = {item["voice_id"] for item in reports["profiles"]}
-        if not chosen or not chosen.issubset(known):
+        if not chosen or not chosen.issubset(known | published.keys()):
             raise ValueError("select registered voice IDs for validation")
-        blocked = {
-            item["voice_id"]: item["status"]
-            for item in reports["profiles"]
-            if item["status"] in {"missing or invalid asset", "model incompatibility"}
-        }
+        blocked = (
+            {
+                item["voice_id"]: item["status"]
+                for item in reports["profiles"]
+                if item["status"]
+                in {"missing or invalid asset", "model incompatibility"}
+            }
+            if engine == "qwen"
+            else {}
+        )
+        if persistent:
+            role = "qwen_prompt" if engine == "qwen" else "reference_audio"
+            blocked.update(
+                {
+                    voice: f"Selected {engine} asset is missing from the published voice library."
+                    for voice in chosen
+                    if voice not in known
+                    or role not in published.get(voice, {}).get("assets", {})
+                }
+            )
         segments = [
             Segment(
                 segment_id=voice,
@@ -291,7 +381,15 @@ class KaggleJobs:
                     voice_sha256="",
                 )
             )
-        job = self._prepare("validation", segments, batch_size=MAX_SEGMENTS_PER_BATCH)
+        job = self._prepare(
+            "validation",
+            segments,
+            batch_size=MAX_SEGMENTS_PER_BATCH,
+            engine=engine,
+            persistent=persistent,
+            allow_model_download=not persistent,
+            gpu_workers=2 if persistent else 1,
+        )
         job.failures.update(
             {voice: blocked[voice] for voice in chosen & blocked.keys()}
         )
@@ -307,6 +405,7 @@ class KaggleJobs:
         filename: str,
         transcript: str,
         language: str,
+        persistent: bool = False,
     ) -> Job:
         filename = Path(filename).name
         suffix = Path(filename).suffix.lower()
@@ -342,7 +441,13 @@ class KaggleJobs:
             voice_sha256=digest,
         )
         return self._prepare(
-            "voice_creation", [probe], batch_size=1, reference=reference, source=source
+            "voice_creation",
+            [probe],
+            batch_size=1,
+            reference=reference,
+            source=source,
+            persistent=persistent,
+            allow_model_download=not persistent,
         )
 
     def _check_new_voice(self, voice_id: str, filename: str) -> None:
@@ -367,11 +472,16 @@ class KaggleJobs:
         segments: list[Segment],
         *,
         batch_size: int,
+        planned_batches: list[list[Segment]] | None = None,
         script_path: str | None = None,
         reference: Reference | None = None,
         source: Path | None = None,
         regenerate_requested: bool = False,
         engine: Literal["index", "qwen"] = "qwen",
+        persistent: bool = False,
+        gpu_workers: Literal[1, 2] = 1,
+        allow_model_download: bool = True,
+        previous: Job | None = None,
     ) -> Job:
         if not 1 <= batch_size <= MAX_SEGMENTS_PER_BATCH:
             raise ValueError(f"batch size must be 1 to {MAX_SEGMENTS_PER_BATCH}")
@@ -390,6 +500,25 @@ class KaggleJobs:
 
         assets = {}
         contents: dict[str, Path | bytes] = {}
+        library: Resource | None = None
+        model_resource: Resource | None = None
+        spec = model_spec(engine)
+        if persistent:
+            provision = self.models.read(engine)
+            if provision and provision.spec_sha256 == digest_bytes(
+                canonical_json(spec)
+            ):
+                model_resource = provision.binding
+            if not model_resource and not allow_model_download:
+                raise ValueError(
+                    f"Provision the pinned {engine} model before preparing GPU synthesis."
+                )
+            state = self.voice_library.read()
+            library = state.binding
+            if not library and segments and not reference:
+                raise ValueError(
+                    "Synchronize the shared private voice library before preparing GPU synthesis."
+                )
         if segments and reference is None:
             chosen = {item.voice_id for item in segments}
             available = [
@@ -446,6 +575,48 @@ class KaggleJobs:
                     contents[asset.metadata_sha256 + ".json"] = metadata
             for segment in segments:
                 segment.voice_sha256 = assets[segment.voice_id].sha256
+            if persistent:
+                for asset in assets.values():
+                    row = (
+                        state.manifest["voices"]
+                        .get(asset.voice_id, {})
+                        .get("assets", {})
+                    )
+                    role = "reference_audio" if engine == "index" else "qwen_prompt"
+                    matches = row.get(role, {}).get("sha256") == asset.sha256
+                    if asset.metadata_sha256:
+                        matches = (
+                            matches
+                            and row.get("metadata", {}).get("sha256")
+                            == asset.metadata_sha256
+                        )
+                    if not matches:
+                        raise ValueError(
+                            f"{asset.voice_id}: synchronize the current voice asset before synthesis."
+                        )
+                job.transfer_files.clear()
+                contents.clear()
+
+        if previous:
+            older = {
+                segment.segment_id: segment
+                for batch in previous.batches
+                for segment in batch.manifest.segments
+            }
+            for segment in segments:
+                old = older.get(segment.segment_id)
+                if old and segment.model_dump(exclude={"output_id"}) == old.model_dump(
+                    exclude={"output_id"}
+                ):
+                    segment.output_id = old.output_id
+            if segments and all(
+                segment.output_id == older[segment.segment_id].output_id
+                for segment in segments
+            ):
+                original = previous.batches[0].manifest
+                if original.voice_library:
+                    library = original.voice_library
+                    model_resource = original.model_resource
         if reference and source:
             job.transfer_files.append(reference.filename)
             contents["reference" + Path(reference.filename).suffix.lower()] = source
@@ -478,9 +649,13 @@ class KaggleJobs:
                         )
                 else:
                     destination.write_bytes(item)
-        offsets = range(0, len(segments) or 1, batch_size)
-        for index, offset in enumerate(offsets):
-            selected = segments[offset : offset + batch_size]
+        batches = planned_batches
+        if batches is None:
+            batches = [
+                segments[offset : offset + batch_size]
+                for offset in range(0, len(segments) or 1, batch_size)
+            ]
+        for index, selected in enumerate(batches):
             voice_ids = {item.voice_id for item in selected}
             manifest = Manifest(
                 job_id=job_id,
@@ -488,15 +663,21 @@ class KaggleJobs:
                 project_id=self.workspace.project_id,
                 purpose=purpose,
                 model_id=INDEX_MODEL_ID if engine == "index" else MODEL_ID,
-                model_revision=INDEX_MODEL_REVISION
-                if engine == "index"
-                else MODEL_REVISION,
+                model_revision=(
+                    INDEX_MODEL_REVISION if engine == "index" else MODEL_REVISION
+                ),
                 segments=selected,
                 assets=[asset for asset in all_assets if asset.voice_id in voice_ids],
                 dataset_slug=slug,
                 reference=reference,
+                parameters=previous.batches[0].manifest.parameters if previous else {},
+                voice_library=library if not reference else None,
+                model_resource=model_resource,
+                gpu_workers=gpu_workers,
+                allow_model_download=allow_model_download,
             )
             job.batches.append(Batch(manifest=manifest))
+        job.segment_states = {segment.segment_id: "pending" for segment in segments}
         self._save(job)
         return job
 
@@ -520,21 +701,34 @@ class KaggleJobs:
                 only_missing=not job.regenerate_requested,
                 engine="index" if manifest.model_id == INDEX_MODEL_ID else "qwen",
                 batch_size=batch_size,
+                gpu_workers=manifest.gpu_workers,
+                allow_model_download=manifest.allow_model_download,
+                legacy_snapshot=manifest.voice_library is None
+                and manifest.dataset_slug is not None,
+                previous=job,
             )
         elif manifest.purpose == "bootstrap":
             retry = self.prepare_bootstrap()
         elif manifest.purpose == "validation":
-            targets = sorted(
-                {
-                    segment.voice_id
-                    for batch in job.batches
-                    for segment in batch.manifest.segments
-                    if segment.segment_id in job.failures
-                }
-            )
+            targets = [
+                segment.model_copy(deep=True)
+                for batch in job.batches
+                for segment in batch.manifest.segments
+                if segment.segment_id in job.failures
+                and segment.segment_id not in job.imported
+            ]
             if not targets:
                 raise ValueError("this job has no failed voices to retry")
-            retry = self.prepare_validation(targets)
+            retry = self._prepare(
+                "validation",
+                targets,
+                batch_size=batch_size,
+                engine="index" if manifest.model_id == INDEX_MODEL_ID else "qwen",
+                persistent=manifest.voice_library is not None,
+                allow_model_download=manifest.allow_model_download,
+                gpu_workers=manifest.gpu_workers,
+                previous=job,
+            )
         else:
             reference = manifest.reference
             if reference is None:
@@ -550,6 +744,7 @@ class KaggleJobs:
                 filename=reference.filename,
                 transcript=reference.transcript,
                 language=reference.language,
+                persistent=manifest.model_resource is not None,
             )
         retry.parent_job_id = job_id
         self._save(retry)
@@ -563,6 +758,61 @@ class KaggleJobs:
             self._save(job)
         return job
 
+    def set_paused(self, job_id: str, paused: bool) -> Job:
+        """Wait for the active batch to become durable before pausing submissions."""
+        with FileLock(self.root / job_id / ".runner.lock"):
+            job = self.get(job_id)
+            if not job.authorized or job.state in TERMINAL_STATES:
+                raise ValueError(
+                    "Pause or resume requires an authorized unfinished job."
+                )
+            job.pause_after_batch = paused
+            if not paused and job.state == "paused":
+                job.state = "prepared"
+            self._save(job)
+            return job
+
+    def library_status(
+        self,
+        additional: set[str] | None = None,
+        *,
+        remote: bool = False,
+        structural: bool = False,
+    ) -> dict[str, Any]:
+        status = self.voice_library.status(
+            additional, remote=remote, structural=structural
+        )
+        for workspace in (
+            self.workspace,
+            Workspace(VALIDATION_PROJECT, self.workspace.root),
+        ):
+            source = KaggleJobs(workspace, self.inventory, self.client)
+            for job in reversed(source.list()):
+                if not job.batches or job.batches[0].manifest.purpose != "validation":
+                    continue
+                engine = (
+                    "index"
+                    if job.batches[0].manifest.model_id == INDEX_MODEL_ID
+                    else "qwen"
+                )
+                role = "reference_audio" if engine == "index" else "qwen_prompt"
+                for batch in job.batches:
+                    for segment in batch.manifest.segments:
+                        row = status["voices"].get(segment.voice_id, {})
+                        if (
+                            row.get("assets", {}).get(role, {}).get("sha256")
+                            != segment.voice_sha256
+                        ):
+                            continue
+                        preview = job.imported.get(segment.segment_id)
+                        if preview and Path(preview).is_file():
+                            row["compatibility"][engine] = "GPU synthesis passed"
+                        elif segment.segment_id in job.failures:
+                            row["compatibility"][engine] = job.failures[
+                                segment.segment_id
+                            ]
+        return status
+
     def recover(self, job_id: str) -> Job:
         """Retry contact or retrieval for existing execution versions."""
         with FileLock(self.root / job_id / ".runner.lock"):
@@ -571,27 +821,18 @@ class KaggleJobs:
                 return job
             recovered = False
             for batch in job.batches:
-                if batch.failure_phase in {
-                    "submitted",
-                    "queued",
-                    "running",
-                    "downloading",
-                }:
-                    batch.state = batch.failure_phase
-                elif batch.failure_phase == "importing":
-                    batch.state = "downloading"
-                elif (
-                    batch.failure_phase == "submitting" and not batch.submitted_version
-                ):
-                    batch.state = "submitting"
-                else:
+                recovery = batch.recovery_state()
+                if recovery is None:
                     continue
+                batch.state = recovery
                 recovered = True
                 batch.error = None
                 batch.failure_phase = None
                 batch.attempts = 0
                 for item in batch.manifest.segments:
-                    job.failures.pop(item.segment_id, None)
+                    if item.segment_id not in job.imported:
+                        job.failures.pop(item.segment_id, None)
+                        job.segment_states[item.segment_id] = "pending"
             if not recovered:
                 raise ValueError("no existing Kaggle execution is available to recover")
             job.state = "queued"
@@ -609,7 +850,7 @@ class KaggleJobs:
 
     def _step_locked(self, job_id: str) -> Job:
         job = self.get(job_id)
-        if job.state in TERMINAL_STATES:
+        if job.state in TERMINAL_STATES or job.state == "paused":
             return job
         if not job.authorized:
             raise ValueError(
@@ -618,6 +859,11 @@ class KaggleJobs:
         batch = next(
             batch for batch in job.batches if batch.state not in TERMINAL_STATES
         )
+        if job.pause_after_batch and batch.state in {"prepared", "uploading"}:
+            job.state = "paused"
+            self._save(job)
+            return job
+        previous_state = (job.state, batch.model_dump(exclude={"manifest"}))
         try:
             batch.error = None
             self._advance(job, batch)
@@ -626,8 +872,8 @@ class KaggleJobs:
             batch.attempts += 1
             batch.error = str(exc)
             transient = exc.code is None or exc.code in {408, 429} or exc.code >= 500
-            if (
-                batch.attempts >= MAX_CONTACT_FAILURES and not transient
+            if batch.attempts >= (
+                MAX_CONTACT_FAILURES * 3 if transient else MAX_CONTACT_FAILURES
             ) or exc.code in {401, 403}:
                 self._fail_batch(job, batch, str(exc))
             if exc.code in {401, 403}:
@@ -650,8 +896,13 @@ class KaggleJobs:
             else:
                 job.state = "complete"
         else:
-            job.state = batch.state if batch.state not in TERMINAL_STATES else "queued"
-        self._save(job)
+            job.state = (
+                batch.state
+                if batch.state not in TERMINAL_STATES
+                else ("paused" if job.pause_after_batch else "queued")
+            )
+        if previous_state != (job.state, batch.model_dump(exclude={"manifest"})):
+            self._save(job)
         return job
 
     def _fail_batch(
@@ -663,6 +914,9 @@ class KaggleJobs:
         for segment in batch.manifest.segments:
             if segment.segment_id not in job.imported:
                 job.failures[segment.segment_id] = error
+                job.segment_states[segment.segment_id] = (
+                    "cancelled" if state == "cancelled" else "failed"
+                )
 
     def _advance(self, job: Job, batch: Batch) -> None:
         if not job.owner:
@@ -671,11 +925,33 @@ class KaggleJobs:
         folder = self.root / job.job_id
         manifest = batch.manifest
         slug = manifest.dataset_slug
+        if (
+            batch.state == "prepared"
+            and manifest.voice_library
+            and not batch.dataset_verified
+        ):
+            library = manifest.voice_library
+            info = self.client.dataset_info(library.base)
+            if not info or not info["private"] or info["version"] < library.version:
+                raise ValueError("The pinned private voice library version is missing.")
+            if (
+                digest_bytes(canonical_json(self.client.dataset_manifest(library.ref)))
+                != library.sha256
+            ):
+                raise ValueError(
+                    "The pinned private voice library manifest does not match."
+                )
+            batch.dataset_verified = True
         if batch.state in {"prepared", "uploading"} and slug:
             batch.state = job.state = "uploading"
             self._save(job)
             ref = f"{job.owner}/{slug}"
             info = self.client.dataset_info(ref)
+            if info is None and not batch.upload_requested_at:
+                reusable_slug = self._reusable_index_snapshot(job, manifest)
+                if reusable_slug:
+                    slug = manifest.dataset_slug = reusable_slug
+                    info = {"status": "ready", "private": True, "version": 1}
             status = str(info["status"]).lower() if info else None
             if status in {"error", "failed"}:
                 raise ValueError("Kaggle could not prepare the private voice snapshot")
@@ -717,6 +993,7 @@ class KaggleJobs:
             self._save(job)
             version = self.client.submit(submission, kernel)
             batch.submitted_version = version
+            batch.submitted_at = datetime.now(UTC)
             batch.state = job.state = "submitted"
             self._save(job)
             self.client.verify_kernel(f"{kernel}/{version}", source_hash)
@@ -727,6 +1004,7 @@ class KaggleJobs:
             # second version under this slug without knowing what was accepted.
             self.client.verify_kernel(f"{kernel}/1", sha256(submission / "worker.py"))
             batch.submitted_version = 1
+            batch.submitted_at = batch.submitted_at or datetime.now(UTC)
             batch.state = "queued"
             return
         if not batch.submitted_version:
@@ -743,6 +1021,8 @@ class KaggleJobs:
                 batch.state = "queued" if state == "new_script" else state
                 if state == "cancel_requested":
                     batch.state = "running"
+                if batch.state == "running" and not batch.running_at:
+                    batch.running_at = datetime.now(UTC)
                 return
             if state in {"error", "cancel_acknowledged"}:
                 self._save_logs(ref, folder, manifest.batch_index)
@@ -753,6 +1033,10 @@ class KaggleJobs:
                     "cancelled" if state == "cancel_acknowledged" else "failed",
                 )
                 batch.failure_phase = "remote_execution"
+                if state == "error":
+                    for item in manifest.segments:
+                        if item.segment_id not in job.imported:
+                            job.segment_states[item.segment_id] = "lost"
                 return
             if state != "complete":
                 raise ValueError(f"unknown Kaggle worker state: {state}")
@@ -779,6 +1063,60 @@ class KaggleJobs:
             if manifest.model_id == INDEX_MODEL_ID
             else ".pt"
         )
+
+    def _reusable_index_snapshot(self, job: Job, manifest: Manifest) -> str | None:
+        if manifest.model_id != INDEX_MODEL_ID or manifest.reference:
+            return None
+        required = {
+            (asset.sha256, self._asset_suffix(manifest, asset))
+            for asset in manifest.assets
+        }
+        if not required:
+            return None
+        available: dict[str, set[tuple[str, str]]] = {}
+        for path in self.workspace.root.glob("*/audio/kaggle/*/job.json"):
+            try:
+                previous = Job.model_validate_json(path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if (
+                previous.job_id == job.job_id
+                or not previous.owner
+                or previous.owner.casefold() != job.owner.casefold()
+            ):
+                continue
+            verified = {
+                b.manifest.dataset_slug for b in previous.batches if b.dataset_verified
+            }
+            for batch in previous.batches:
+                snapshot = batch.manifest
+                slug = snapshot.dataset_slug
+                if (
+                    slug in verified
+                    and snapshot.model_id == INDEX_MODEL_ID
+                    and not snapshot.reference
+                    and slug
+                    and re.fullmatch(r"narrare-voices-[a-f0-9]{28}", slug)
+                    and slug != manifest.dataset_slug
+                ):
+                    available.setdefault(slug, set()).update(
+                        (asset.sha256, self._asset_suffix(snapshot, asset))
+                        for asset in snapshot.assets
+                    )
+        for slug, assets in sorted(
+            available.items(), key=lambda item: (len(item[1]), item[0])
+        ):
+            if not required <= assets:
+                continue
+            info = self.client.dataset_info(f"{job.owner}/{slug}")
+            if (
+                info
+                and str(info["status"]).lower() == "ready"
+                and info["private"]
+                and info["version"] == 1
+            ):
+                return slug
+        return None
 
     def _snapshot_inputs(self, folder: Path, job: Job) -> dict[str, Path]:
         hashes = {}
@@ -839,6 +1177,18 @@ class KaggleJobs:
                 raise ValueError(
                     "remote runtime does not attest the requested CUDA checkpoint"
                 )
+            if (
+                manifest.model_resource
+                and result.runtime.get("model_resource_sha256")
+                != manifest.model_resource.sha256
+            ):
+                raise ValueError("The worker did not attest the pinned model resource.")
+            if (
+                manifest.voice_library
+                and result.runtime.get("voice_library_sha256")
+                != manifest.voice_library.sha256
+            ):
+                raise ValueError("The worker did not attest the pinned voice manifest.")
             entries = {item.output_id: item for item in result.entries}
             if len(entries) != len(result.entries) or set(entries) != {
                 segment.output_id for segment in manifest.segments
@@ -878,11 +1228,13 @@ class KaggleJobs:
                     job.failures[segment.segment_id] = (
                         "result has mismatched segment or prompt identity"
                     )
+                    job.segment_states[segment.segment_id] = "failed"
                     continue
                 if entry.status != "ok":
                     job.failures[segment.segment_id] = (
                         f"{entry.status}: {entry.error or 'no details'}"
                     )
+                    job.segment_states[segment.segment_id] = "failed"
                     continue
                 try:
                     audio = _verified_audio(
@@ -890,9 +1242,9 @@ class KaggleJobs:
                         path.parent,
                         segment,
                         entry,
-                        sample_rate=22050
-                        if manifest.model_id == INDEX_MODEL_ID
-                        else 24000,
+                        sample_rate=(
+                            22050 if manifest.model_id == INDEX_MODEL_ID else 24000
+                        ),
                     )
                     if manifest.purpose == "synthesis":
                         matches = current_cast.get(segment.segment_id) == (
@@ -916,10 +1268,26 @@ class KaggleJobs:
                     if manifest.purpose == "voice_creation":
                         self._install_voice(archive, path.parent, manifest, result)
                     job.imported[segment.segment_id] = str(audio)
+                    job.segment_states[segment.segment_id] = "completed"
                     job.failures.pop(segment.segment_id, None)
-                    self._save(job)
+                    if manifest.voice_library:
+                        try:
+                            self.voice_library.record_compatibility(
+                                (
+                                    "index"
+                                    if manifest.model_id == INDEX_MODEL_ID
+                                    else "qwen"
+                                ),
+                                segment.voice_sha256,
+                                remote_ref,
+                            )
+                        except OSError:
+                            note = "Could not update the local voice compatibility evidence."
+                            if note not in job.warnings:
+                                job.warnings.append(note)
                 except (OSError, ValueError, RuntimeError) as exc:
                     job.failures[segment.segment_id] = f"import failed: {exc}"
+                    job.segment_states[segment.segment_id] = "failed"
                     if isinstance(exc, OSError):
                         batch.error = "A local write failed. Recover this execution to retry importing."
                         batch.failure_phase = "importing"
@@ -946,17 +1314,27 @@ class KaggleJobs:
             speaker=segment.speaker,
             text=segment.text,
             voice_profile_id=segment.voice_id,
-            voice_prompt_path=str(snapshot),
+            voice_prompt_path=(
+                f"kaggle:{manifest.voice_library.ref}/{segment.voice_sha256}{suffix}"
+                if manifest.voice_library
+                else str(snapshot)
+            ),
             script_artifact_path=job.script_path or "",
-            adapter="kaggle_index"
-            if manifest.model_id == INDEX_MODEL_ID
-            else "kaggle_qwen",
+            adapter=(
+                "kaggle_index" if manifest.model_id == INDEX_MODEL_ID else "kaggle_qwen"
+            ),
             model_path=manifest.model_id,
             parameters={
                 **manifest.parameters,
                 "remote_result_id": segment.output_id,
                 "remote_execution": remote_ref,
                 "model_revision": manifest.model_revision,
+                "model_resource": (
+                    manifest.model_resource.ref if manifest.model_resource else None
+                ),
+                "voice_library": (
+                    manifest.voice_library.ref if manifest.voice_library else None
+                ),
                 "voice_sha256": segment.voice_sha256,
                 "wav_sha256": entry.wav_sha256,
                 "chunks": entry.chunks,
@@ -1137,6 +1515,6 @@ def wait_for_job(
 ) -> Job:
     while True:
         job = service.step(job_id)
-        if job.state in TERMINAL_STATES:
+        if job.state in TERMINAL_STATES or job.state == "paused":
             return job
         time.sleep(interval)

@@ -52,15 +52,40 @@ class KaggleClient:
             raise
 
     def create_dataset(self, folder: Path) -> None:
-        self.call("create_dataset", folder=str(folder), timeout=180)
+        self.call("create_dataset", folder=str(folder), timeout=600)
+
+    def version_dataset(
+        self, folder: Path, ref: str, previous: int, notes: str
+    ) -> None:
+        self.call(
+            "version_dataset",
+            folder=str(folder),
+            ref=ref,
+            previous=previous,
+            notes=notes,
+            timeout=600,
+        )
+
+    def dataset_manifest(self, ref: str) -> dict[str, Any]:
+        return self.call("dataset_manifest", ref=ref)
+
+    def download_dataset(self, ref: str, folder: Path) -> None:
+        self.call("download_dataset", ref=ref, folder=str(folder), timeout=240)
+
+    def model_manifest(self, ref: str) -> dict[str, Any]:
+        return self.call("model_manifest", ref=ref)
 
     def submit(self, folder: Path, ref: str) -> int:
         return self.call(
             "submit", folder=str(folder), ref=ref, accelerator=ACCELERATOR, timeout=120
         )
 
-    def verify_kernel(self, ref: str, source_sha256: str) -> None:
-        self.call("verify_kernel", ref=ref, source_sha256=source_sha256)
+    def verify_kernel(
+        self, ref: str, source_sha256: str, *, enable_gpu: bool = True
+    ) -> None:
+        self.call(
+            "verify_kernel", ref=ref, source_sha256=source_sha256, enable_gpu=enable_gpu
+        )
 
     def status(self, ref: str) -> dict[str, Any]:
         return self.call("status", ref=ref)

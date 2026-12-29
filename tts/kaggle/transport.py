@@ -1,3 +1,4 @@
+import ast
 import hashlib
 import json
 from pathlib import Path
@@ -10,7 +11,21 @@ SOURCE_DIR = Path(__file__).resolve().parent
 
 
 def manifest_json(manifest: Manifest) -> str:
-    return manifest.model_dump_json()
+    return manifest.serialized()
+
+
+def _embedded_source(path: Path) -> str:
+    """Dependencies between the embedded modules already share one namespace."""
+    source = path.read_text(encoding="utf-8")
+    lines = source.splitlines(keepends=True)
+    for statement in ast.parse(source).body:
+        if isinstance(statement, ast.ImportFrom) and (
+            statement.module or ""
+        ).startswith("tts."):
+            lines[statement.lineno - 1 : statement.end_lineno] = ["\n"] * (
+                statement.end_lineno - statement.lineno + 1
+            )
+    return "".join(lines)
 
 
 def dataset_slug(assets: list[dict[str, Any]], reference: dict[str, Any] | None) -> str:
@@ -37,24 +52,31 @@ def write_submission(folder: Path, job: Job, batch: Batch) -> str:
         "is_private": True,
         "enable_gpu": True,
         "enable_internet": True,
+        "session_timeout_seconds": int(
+            manifest.parameters.get("session_timeout_seconds", 10800)
+        ),
         "dataset_sources": (
-            [f"{job.owner}/{manifest.dataset_slug}"] if manifest.dataset_slug else []
+            [manifest.voice_library.base]
+            if manifest.voice_library
+            else (
+                [f"{job.owner}/{manifest.dataset_slug}"]
+                if manifest.dataset_slug
+                else []
+            )
         ),
         "competition_sources": [],
-        "kernel_sources": [],
+        "kernel_sources": (
+            [manifest.model_resource.base] if manifest.model_resource else []
+        ),
     }
-    prompt_source = (SOURCE_DIR.parent / "qwen" / "prompt.py").read_text(
-        encoding="utf-8"
+    modules = (
+        SOURCE_DIR.parent / "qwen" / "prompt.py",
+        SOURCE_DIR / "model_payload.py",
+        SOURCE_DIR / "worker.py",
+        SOURCE_DIR / "multi.py",
     )
-    worker = (
-        (SOURCE_DIR / "worker.py")
-        .read_text(encoding="utf-8")
-        .replace(
-            "from tts.qwen.prompt import PromptCompatibilityError, read_prompt_items\n",
-            "",
-        )
-    )
-    source = f"{prompt_source}\n\n{worker}\n\nrun({manifest_json(manifest)!r})\n"
+    source = "\n\n".join(_embedded_source(path) for path in modules)
+    source += f"\n\nrun({manifest_json(manifest)!r})\n"
     compile(source, "worker.py", "exec")
     (folder / "worker.py").write_text(source, encoding="utf-8", newline="\n")
     (folder / "kernel-metadata.json").write_text(json.dumps(metadata), encoding="utf-8")

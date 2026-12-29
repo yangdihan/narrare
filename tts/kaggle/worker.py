@@ -1,5 +1,6 @@
 """Kaggle script body. The submitter embeds the prompt reader and frozen manifest."""
 
+from contextlib import nullcontext
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
@@ -16,6 +17,12 @@ from typing import Any
 import zipfile
 
 from tts.qwen.prompt import PromptCompatibilityError, read_prompt_items
+
+
+def write_worker_json(path: Path, value: dict) -> None:
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
 
 
 def file_hash(path: Path) -> str:
@@ -47,6 +54,40 @@ def installed(package: str, expected: str) -> bool:
         return version(package).split("+")[0] == expected
     except PackageNotFoundError:
         return False
+
+
+def install_qwen(manifest: dict[str, Any]) -> None:
+    import torch
+
+    pins = {
+        "qwen-tts": manifest["qwen_version"],
+        "transformers": "4.57.3",
+        "accelerate": "1.12.0",
+        "soundfile": "0.13.1",
+        "librosa": "0.11.0",
+        "torchaudio": str(torch.__version__).split("+")[0],
+    }
+    if any(not installed(package, expected) for package, expected in pins.items()):
+        requirements = [f"{package}=={expected}" for package, expected in pins.items()]
+        with TemporaryDirectory() as temporary:
+            constraint = Path(temporary) / "constraints.txt"
+            constraint.write_text(f"torch=={torch.__version__}\n")
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    "--retries",
+                    "2",
+                    "-c",
+                    str(constraint),
+                    *requirements,
+                ],
+                check=True,
+                timeout=1200,
+            )
 
 
 def open_model(manifest: dict[str, Any], runtime: dict[str, Any]) -> tuple[Any, Any]:
@@ -122,35 +163,8 @@ def open_model(manifest: dict[str, Any], runtime: dict[str, Any]) -> tuple[Any, 
     )
 
     runtime["phase"] = "dependency_installation"
-    pins = {
-        "qwen-tts": manifest["qwen_version"],
-        "transformers": "4.57.3",
-        "accelerate": "1.12.0",
-        "soundfile": "0.13.1",
-        "librosa": "0.11.0",
-        "torchaudio": str(torch.__version__).split("+")[0],
-    }
-    if any(not installed(package, expected) for package, expected in pins.items()):
-        requirements = [f"{package}=={expected}" for package, expected in pins.items()]
-        with TemporaryDirectory() as temporary:
-            constraint = Path(temporary) / "constraints.txt"
-            constraint.write_text(f"torch=={torch.__version__}\n")
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "install",
-                    "--disable-pip-version-check",
-                    "--retries",
-                    "2",
-                    "-c",
-                    str(constraint),
-                    *requirements,
-                ],
-                check=True,
-                timeout=1200,
-            )
+    if os.environ.get("NARRARE_DEPENDENCIES_READY") != "1":
+        install_qwen(manifest)
     runtime.update(
         qwen_tts=version("qwen-tts"),
         transformers=version("transformers"),
@@ -159,20 +173,28 @@ def open_model(manifest: dict[str, Any], runtime: dict[str, Any]) -> tuple[Any, 
         huggingface_hub=version("huggingface-hub"),
     )
 
-    runtime["phase"] = "model_download"
-    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-    from huggingface_hub import snapshot_download
+    checkpoint = os.environ.get("NARRARE_MODEL_PATH")
+    if checkpoint:
+        snapshot = checkpoint
+    else:
+        if not manifest.get("allow_model_download", True):
+            raise RuntimeError("Pinned model resource is required for synthesis.")
+        runtime["phase"] = "model_download"
+        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+        from huggingface_hub import snapshot_download
 
-    snapshot = snapshot_download(
-        repo_id=manifest["model_id"],
-        revision=manifest["model_revision"],
-        allow_patterns=["*.json", "*.safetensors", "merges.txt"],
-    )
-    if Path(snapshot).name != manifest["model_revision"]:
-        raise RuntimeError(
-            "Hugging Face snapshot revision does not match the requested model."
+        snapshot = snapshot_download(
+            repo_id=manifest["model_id"],
+            revision=manifest["model_revision"],
+            allow_patterns=["*.json", "*.safetensors", "merges.txt"],
         )
-    runtime.update(model_id=manifest["model_id"], model_revision=Path(snapshot).name)
+        if Path(snapshot).name != manifest["model_revision"]:
+            raise RuntimeError(
+                "Hugging Face returned an unexpected checkpoint revision."
+            )
+    runtime.update(
+        model_id=manifest["model_id"], model_revision=manifest["model_revision"]
+    )
 
     runtime["phase"] = "model_initialization"
     from transformers.utils import import_utils
@@ -244,33 +266,49 @@ def index_environment() -> bool:
 
 def open_index(manifest: dict[str, Any], runtime: dict[str, Any]) -> tuple[Any, None]:
     import torch
-    from huggingface_hub import snapshot_download
     from indextts.infer_v2_5 import IndexTTS2
-    from indextts.utils.model_download import ensure_models_available
 
     if not torch.cuda.is_available():
         raise RuntimeError("IndexTTS requires a usable Kaggle CUDA GPU")
+    use_bf16 = torch.cuda.get_device_capability(0)[
+        0
+    ] >= 8 and torch.cuda.is_bf16_supported(including_emulation=False)
     runtime.update(
         device="cuda:0",
+        python=platform.python_version(),
+        torch=torch.__version__,
+        cuda=torch.version.cuda,
+        precision="bfloat16" if use_bf16 else "float32",
         model_id=manifest["model_id"],
         model_revision=manifest["model_revision"],
         index_source=INDEX_SOURCE,
         engine_char_limit=180,
         gpu=torch.cuda.get_device_name(0),
     )
-    checkpoint = Path("/tmp/narrare-index-checkpoint")
-    snapshot_download(
-        manifest["model_id"],
-        revision=manifest["model_revision"],
-        local_dir=checkpoint,
-        token=False,
-    )
-    ensure_models_available(str(checkpoint))
+    pinned = os.environ.get("NARRARE_MODEL_PATH")
+    if pinned:
+        checkpoint = Path(pinned)
+    else:
+        if not manifest.get("allow_model_download", True):
+            raise RuntimeError(
+                "Pinned IndexTTS model resource is required for synthesis."
+            )
+        from huggingface_hub import snapshot_download
+        from indextts.utils.model_download import ensure_models_available
+
+        checkpoint = Path("/tmp/narrare-index-checkpoint")
+        snapshot_download(
+            manifest["model_id"],
+            revision=manifest["model_revision"],
+            local_dir=checkpoint,
+            token=False,
+        )
+        ensure_models_available(str(checkpoint))
     model = IndexTTS2(
         cfg_path=str(checkpoint / "config.yaml"),
         model_dir=str(checkpoint),
         device="cuda:0",
-        use_bf16=torch.cuda.is_bf16_supported(),
+        use_bf16=use_bf16,
         use_qwen_emo=True,
     )
     return model, None
@@ -422,12 +460,14 @@ def synthesize_audio(
     }
 
 
-def run(manifest_json: str) -> None:
-    manifest = json.loads(manifest_json)
+def run_shard(
+    manifest: dict[str, Any],
+    manifest_json: str,
+    output: Path,
+    *,
+    journal: bool = False,
+) -> None:
     index = manifest["model_id"] == "IndexTeam/IndexTTS-2.5"
-    if index and index_environment():
-        return
-    output = Path("/kaggle/working")
     output.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     runtime: dict[str, Any] = {"phase": "gpu_preflight"}
@@ -441,7 +481,21 @@ def run(manifest_json: str) -> None:
     prompt_hashes: dict[str, str] = {}
     prompt_errors: dict[str, tuple[str, str]] = {}
     slug = manifest["dataset_slug"]
-    with zipfile.ZipFile(output / "narrare-result.zip", "w") as archive:
+    library_root = os.environ.get("NARRARE_LIBRARY_PATH")
+    archive_context = (
+        nullcontext()
+        if journal
+        else zipfile.ZipFile(output / "narrare-result.zip", "w")
+    )
+    parameters = {
+        key: value
+        for key, value in manifest["parameters"].items()
+        if key != "session_timeout_seconds"
+    }
+    with (
+        archive_context as archive,
+        TemporaryDirectory(prefix="narrare-references-") as reference_cache,
+    ):
         try:
             if manifest["schema_version"] != 1:
                 raise ValueError("unsupported Narrare manifest version")
@@ -476,38 +530,49 @@ def run(manifest_json: str) -> None:
                 digest = asset["sha256"]
                 try:
                     suffix = Path(asset["source_model"]).suffix if index else ".pt"
-                    path = dataset_file(slug, digest + suffix)
+                    filename = digest + suffix
+                    path = (
+                        Path(library_root) / filename
+                        if library_root
+                        else dataset_file(slug, filename)
+                    )
                     if file_hash(path) != digest:
                         raise ValueError("voice prompt hash mismatch")
                     metadata = asset.get("metadata_sha256")
                     if (
                         metadata
-                        and file_hash(dataset_file(slug, metadata + ".json"))
+                        and file_hash(
+                            Path(library_root) / (metadata + ".json")
+                            if library_root
+                            else dataset_file(slug, metadata + ".json")
+                        )
                         != metadata
                     ):
                         raise ValueError("voice metadata hash mismatch")
                     if index:
-                        from tempfile import gettempdir
-
-                        decoded = Path(gettempdir()) / f"narrare-{digest}.wav"
-                        subprocess.run(
-                            [
-                                "ffmpeg",
-                                "-nostdin",
-                                "-v",
-                                "error",
-                                "-y",
-                                "-i",
-                                str(path),
-                                "-map",
-                                "0:a:0",
-                                "-c:a",
-                                "pcm_f32le",
-                                str(decoded),
-                            ],
-                            check=True,
-                            capture_output=True,
-                        )
+                        decoded = Path(reference_cache) / f"{digest}.wav"
+                        if not decoded.exists():
+                            try:
+                                subprocess.run(
+                                    [
+                                        "ffmpeg",
+                                        "-nostdin",
+                                        "-v",
+                                        "error",
+                                        "-i",
+                                        str(path),
+                                        "-map",
+                                        "0:a:0",
+                                        "-c:a",
+                                        "pcm_f32le",
+                                        str(decoded),
+                                    ],
+                                    check=True,
+                                    capture_output=True,
+                                )
+                            except BaseException:
+                                decoded.unlink(missing_ok=True)
+                                raise
                         prompts[voice] = decoded
                     else:
                         items = read_prompt_items(
@@ -520,6 +585,10 @@ def run(manifest_json: str) -> None:
                 except Exception as exc:
                     prompt_errors[voice] = ("invalid_asset", str(exc)[:400])
             runtime["phase"] = "synthesis"
+            runtime["synthesis_start"] = time.monotonic()
+            runtime["initialize_seconds"] = runtime["synthesis_start"] - started
+            if journal:
+                write_worker_json(output / "runtime.json", runtime)
             for segment in manifest["segments"]:
                 output_id = segment["output_id"]
                 voice = segment["voice_id"]
@@ -542,25 +611,39 @@ def run(manifest_json: str) -> None:
                             model,
                             prompts[voice],
                             segment,
-                            manifest["parameters"],
+                            parameters,
                             runtime["engine_char_limit"],
                             wav,
                             **({"index": True} if index else {}),
                         )
-                        archive.write(wav, wav.name)
+                        if archive is not None:
+                            archive.write(wav, wav.name)
                         entry.update(info, status="ok", wav_sha256=file_hash(wav))
                 except Exception as exc:
                     entry.update(status="synthesis_failure", error=str(exc)[:400])
-                finally:
+                if journal:
+                    write_worker_json(output / (output_id + ".json"), entry)
+                else:
                     wav.unlink(missing_ok=True)
                 result["entries"].append(entry)
             if reference:
-                if any(entry["status"] == "ok" for entry in result["entries"]):
+                if archive is not None and any(
+                    entry["status"] == "ok" for entry in result["entries"]
+                ):
                     archive.write(prompt_path, prompt_path.name)
-                prompt_path.unlink(missing_ok=True)
+                if not journal:
+                    prompt_path.unlink(missing_ok=True)
+            runtime["synthesis_end"] = time.monotonic()
             runtime["phase"] = "complete"
         except Exception as exc:
             result["error"] = f"{runtime['phase']}: {type(exc).__name__}: {exc}"[:800]
             traceback.print_exc()
         runtime["seconds"] = round(time.monotonic() - started, 1)
-        archive.writestr("result.json", json.dumps(result, ensure_ascii=False))
+        if journal:
+            import torch
+
+            if torch.cuda.is_available():
+                runtime["torch_peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
+            write_worker_json(output / "shard-result.json", result)
+        else:
+            archive.writestr("result.json", json.dumps(result, ensure_ascii=False))

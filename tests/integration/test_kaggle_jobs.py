@@ -18,6 +18,7 @@ import soundfile as sf
 from core.pipeline.kaggle_jobs import KaggleJobs, _verified_audio
 from core.pipeline.voice_assets import import_qwen_voice_assets
 from core.pipeline.voice_assignment import list_audio_takes, save_voice_assignments
+from storage.json_store import write_json_atomic
 from storage.workspace import Workspace
 from tts.kaggle.client import KaggleError
 from tts.kaggle.contract import (
@@ -25,11 +26,14 @@ from tts.kaggle.contract import (
     INDEX_SOURCE_REVISION,
     Job,
     Manifest,
+    Resource,
     Segment,
     SegmentResult,
     TERMINAL_STATES,
 )
 from tts.kaggle.inventory import compatibility_inventory
+from tts.kaggle.library import canonical_json, digest_bytes
+from tts.kaggle.models import ModelProvision, model_spec
 from tts.kaggle.transport import manifest_json
 from tts.kaggle.worker import split_for_engine, synthesize_audio
 from ui.web.app import create_app
@@ -38,6 +42,7 @@ from ui.web.app import create_app
 class KaggleFixture:
     def __init__(self) -> None:
         self.datasets: dict[str, set[str]] = {}
+        self.versions: dict[str, list[dict[str, bytes]]] = {}
         self.executions: dict[str, Manifest] = {}
         self.fail_voice: str | None = None
         self.reject_submit = False
@@ -45,6 +50,7 @@ class KaggleFixture:
         self.stale_manifest = False
         self.lose_submit_response = False
         self.cancel = False
+        self.execution_error = False
         self.upload_count = 0
 
     def preflight(self) -> dict[str, str]:
@@ -52,7 +58,7 @@ class KaggleFixture:
 
     def dataset_info(self, ref: str) -> dict | None:
         return (
-            {"private": True, "version": 1, "status": "ready"}
+            {"private": True, "version": len(self.versions[ref]), "status": "ready"}
             if ref in self.datasets
             else None
         )
@@ -60,7 +66,28 @@ class KaggleFixture:
     def create_dataset(self, folder: Path) -> None:
         metadata = json.loads((folder / "dataset-metadata.json").read_text())
         self.datasets[metadata["id"]] = {item.name for item in folder.iterdir()}
+        self.versions[metadata["id"]] = [
+            {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+        ]
         self.upload_count += 1
+
+    def version_dataset(
+        self, folder: Path, ref: str, previous: int, notes: str
+    ) -> None:
+        assert len(self.versions[ref]) == previous
+        self.versions[ref].append(
+            {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+        )
+        self.upload_count += 1
+
+    def dataset_manifest(self, ref: str) -> dict:
+        base, version = ref.rsplit("/", 1)
+        return json.loads(self.versions[base][int(version) - 1]["narrare-library.json"])
+
+    def download_dataset(self, ref: str, folder: Path) -> None:
+        base, version = ref.rsplit("/", 1)
+        for name, data in self.versions[base][int(version) - 1].items():
+            (folder / name).write_bytes(data)
 
     def submit(self, folder: Path, ref: str) -> int:
         if self.reject_submit:
@@ -90,7 +117,9 @@ class KaggleFixture:
 
     def status(self, ref: str) -> dict[str, str]:
         assert ref in self.executions
-        return {"state": "cancel_acknowledged" if self.cancel else "complete"}
+        if self.cancel:
+            return {"state": "cancel_acknowledged"}
+        return {"state": "error" if self.execution_error else "complete"}
 
     def logs(self, ref: str) -> str:
         assert ref in self.executions
@@ -142,6 +171,16 @@ class KaggleFixture:
                             "model_revision": manifest.model_revision,
                             "qwen_tts": manifest.qwen_version,
                             "index_source": INDEX_SOURCE_REVISION,
+                            "model_resource_sha256": (
+                                manifest.model_resource.sha256
+                                if manifest.model_resource
+                                else None
+                            ),
+                            "voice_library_sha256": (
+                                manifest.voice_library.sha256
+                                if manifest.voice_library
+                                else None
+                            ),
                         },
                         "entries": entries,
                         "created_prompt_sha256": (
@@ -240,12 +279,38 @@ def test_kaggle_contract_reopen_retry_retrieve_and_assemble(
     fixture.fail_voice = "child"
     fixture.temporary_download_errors = 4
     service = KaggleJobs(workspace, inventory, fixture)
+    catalog, _ = service.voice_library.inventory_manifest(
+        set(cast.values()) | {"replacement"}
+    )
+    service.voice_library.synchronize(
+        digest_bytes(canonical_json(catalog)), set(cast.values()) | {"replacement"}
+    )
+    write_json_atomic(
+        service.models.root / f"{engine}.json",
+        ModelProvision(
+            base="test-owner/test-model",
+            source_sha256="a" * 64,
+            spec_sha256=digest_bytes(canonical_json(model_spec(engine))),
+            state="ready",
+            binding=Resource(base="test-owner/test-model", version=1, sha256="b" * 64),
+            submitted_version=1,
+        ),
+    )
     monkeypatch.setattr("ui.web.app.KaggleJobs", lambda *_: service)
     monkeypatch.setattr("ui.web.app.wait_for_job", lambda *_: None)
     app_kwargs = {"workspace_root": workspace.root, "voice_inventory_path": inventory}
     base = f"/api/projects/{workspace.project_id}"
 
     with TestClient(create_app(**app_kwargs)) as app:
+        resources = app.get(base + "/kaggle/resources").json()
+        assert resources["models"][engine]["state"] == "ready"
+        assert resources["library"]["binding"]["version"] == 1
+        assert app.post(base + "/kaggle/library", json={}).status_code == 422
+        synced = app.post(
+            base + "/kaggle/library",
+            json={"approval_sha256": resources["library"]["approval_sha256"]},
+        )
+        assert synced.json()["binding"]["version"] == 1 and fixture.upload_count == 1
         body = {"assignments": cast}
         if engine == "qwen":
             body["engine"] = "qwen"
@@ -254,13 +319,12 @@ def test_kaggle_contract_reopen_retry_retrieve_and_assemble(
         job_id = response.json()["job_id"]
         assert not response.json()["authorized"]
         assert ("IndexTTS" in response.json()["phase"]) == (engine == "index")
-        assert not fixture.datasets and not fixture.executions
+        assert not fixture.executions and fixture.upload_count == 1
         with pytest.raises(ValueError, match="explicit authorization"):
             service.step(job_id)
         authorize = base + f"/kaggle/jobs/{job_id}/authorize"
         assert app.post(authorize).status_code == 403
         assert app.post(authorize, json={"confirmed": True}).json()["authorized"]
-        assert service.step(job_id).state == "uploading"
         assert service.step(job_id).state == "submitting"
 
     reopened = KaggleJobs(workspace, inventory, fixture)
@@ -269,10 +333,9 @@ def test_kaggle_contract_reopen_retry_retrieve_and_assemble(
     for _ in range(4):
         assert reopened.step(job_id).state == "downloading"
     assert not list_audio_takes(workspace.project_id, workspace_root=workspace.root)
-    if engine == "index":
-        filenames = next(iter(fixture.datasets.values()))
-        assert any(name.endswith(".wav") for name in filenames)
-        assert not any(name.endswith(".pt") for name in filenames)
+    filenames = next(iter(fixture.datasets.values()))
+    assert any(name.endswith(".wav") for name in filenames)
+    assert any(name.endswith(".pt") for name in filenames)
     reopened = KaggleJobs(workspace, inventory, fixture)
     partial = _finish(reopened, job_id)
     assert partial.state == "partially_completed"
@@ -312,6 +375,7 @@ def test_kaggle_contract_reopen_retry_retrieve_and_assemble(
     ] == [(child_id, "replacement")]
     reopened.authorize(retry.job_id)
     assert _finish(reopened, retry.job_id).state == "complete"
+    assert fixture.upload_count == 1
 
     with TestClient(create_app(**app_kwargs)) as app:
         playlist = app.get(base + "/audio/playlist").json()
@@ -515,3 +579,288 @@ def test_sdk_submission_requests_gpu_batch_execution(tmp_path: Path) -> None:
     assert request.machine_shape == "NvidiaTeslaT4"
     assert request.is_private and request.enable_gpu
     assert request.dataset_data_sources == datasets and request.text == source
+
+
+def test_library_version_retains_existing_job_assets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tts.kaggle import multi
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "example.pt").write_bytes(b"prompt version one")
+    (source / "example.wav").write_bytes(_wav())
+    inventory_root = tmp_path / "voices"
+    inventory = inventory_root / "voice_profiles.json"
+    import_qwen_voice_assets(
+        prompt_source_dir=source,
+        sample_source_dirs=[source],
+        voice_root=inventory_root,
+    )
+    fixture = KaggleFixture()
+    first = KaggleJobs(Workspace("first", tmp_path / "projects"), inventory, fixture)
+    catalog, _ = first.voice_library.inventory_manifest({"example"})
+    approval = digest_bytes(canonical_json(catalog))
+    initial = first.voice_library.synchronize(approval, {"example"})
+    assert initial.binding.version == 1
+    other = KaggleJobs(Workspace("second", tmp_path / "projects"), inventory, fixture)
+    assert other.voice_library.synchronize(approval).binding == initial.binding
+    assert fixture.upload_count == 1
+    assert (
+        len(catalog["voices"]) == 24
+    )  # The 23 curated identities plus the opted-in fixture.
+
+    (source / "example.pt").write_bytes(b"prompt version two")
+    import_qwen_voice_assets(
+        prompt_source_dir=source,
+        sample_source_dirs=[source],
+        voice_root=inventory_root,
+    )
+    status = other.library_status()
+    assert status["voices"]["example"]["synchronization"]["qwen_prompt"] == "outdated"
+    assert (
+        status["voices"]["example"]["synchronization"]["reference_audio"]
+        == "synchronized"
+    )
+    with pytest.raises(ValueError, match="changed"):
+        other.voice_library.synchronize(approval)
+    second = other.voice_library.synchronize(status["approval_sha256"])
+    assert second.binding.version == 2 and fixture.upload_count == 2
+    assert fixture.dataset_manifest(initial.binding.ref) == initial.manifest
+
+    kaggle_input = tmp_path / "input"
+    mount = kaggle_input / "narrare-voice-library"
+    mount.mkdir(parents=True)
+    fixture.download_dataset(second.binding.ref, mount)
+    monkeypatch.setattr(multi, "KAGGLE_INPUT", kaggle_input)
+    old_prompt = initial.manifest["voices"]["example"]["assets"]["qwen_prompt"]
+    new_prompt = second.manifest["voices"]["example"]["assets"]["qwen_prompt"]
+    for state, asset in ((initial, old_prompt), (second, new_prompt)):
+        assert (
+            multi.attached_library(
+                state.binding.model_dump(),
+                [{"voice_id": "example", "sha256": asset["sha256"]}],
+                False,
+            )
+            == mount
+        )
+        assert (
+            hashlib.sha256((mount / asset["filename"]).read_bytes()).hexdigest()
+            == asset["sha256"]
+        )
+
+
+def test_worker_balances_by_cost_and_can_use_one_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from tts.kaggle import multi
+
+    segments = [
+        {"text": "长" * size, "output_id": str(i), "voice_id": "example"}
+        for i, size in enumerate([40, 8, 8, 7, 6])
+    ]
+    balanced = multi.balance_segments(segments, 2)
+    assert [item["output_id"] for item in balanced[0]] == ["0"]
+    assert [item["output_id"] for item in balanced[1]] == ["1", "2", "3", "4"]
+    assert multi.balance_segments(segments, 1) == [segments]
+    calls = []
+
+    def launch(manifest, selected, device, folder, env):
+        calls.append(device)
+        folder.mkdir()
+        runtime = {
+            "device": "cuda:0",
+            "model_id": manifest["model_id"],
+            "model_revision": "a",
+            "synthesis_start": 100.0,
+            "synthesis_end": 110.0,
+        }
+        multi.write_worker_json(folder / "shard-result.json", {"runtime": runtime})
+        for segment in selected:
+            multi.write_worker_json(folder / (segment["output_id"] + ".json"), {})
+        return SimpleNamespace(wait=lambda: None, returncode=0)
+
+    monkeypatch.setattr(multi, "available_devices", lambda index: ([1], [{}, {}]))
+    monkeypatch.setattr(multi, "verify_mounted_weights", lambda *args: tmp_path)
+    monkeypatch.setattr(multi, "install_qwen", lambda manifest: None)
+    monkeypatch.setattr(multi, "launch_shard", launch)
+    monkeypatch.setattr(multi.shutil, "which", lambda command: None)
+    runtime = {}
+    assignments = {}
+    multi._run_workers(
+        {
+            "model_id": "qwen",
+            "model_revision": "a",
+            "model_resource": {"sha256": "b"},
+            "gpu_workers": 2,
+            "assets": [],
+            "segments": segments,
+        },
+        False,
+        runtime,
+        assignments,
+        tmp_path,
+    )
+    assert calls == [1]
+    assert len(assignments) == 5
+    assert runtime["active_gpu_workers"] == 1 and runtime["gpu_fallback"]
+
+    dual = tmp_path / "dual"
+    dual.mkdir()
+    calls.clear()
+
+    def launch_with_failure(manifest, selected, device, folder, env):
+        if device == 1:
+            calls.append(device)
+            folder.mkdir()
+            return SimpleNamespace(wait=lambda: None, returncode=1)
+        return launch(manifest, selected, device, folder, env)
+
+    monkeypatch.setattr(multi, "available_devices", lambda index: ([0, 1], [{}, {}]))
+    monkeypatch.setattr(multi, "launch_shard", launch_with_failure)
+    runtime = {}
+    assignments = {}
+    multi._run_workers(
+        {
+            "model_id": "qwen",
+            "model_revision": "a",
+            "model_resource": {"sha256": "b"},
+            "gpu_workers": 2,
+            "assets": [],
+            "segments": segments,
+        },
+        False,
+        runtime,
+        assignments,
+        dual,
+    )
+    assert calls == [0, 1, 0]
+    assert assignments["0"].name == "gpu-0"
+    assert {assignments[str(i)].name for i in range(1, 5)} == {"single-gpu-recovery"}
+    assert runtime["workers"][-1]["assigned_segments"] == 4
+
+
+@pytest.mark.parametrize("interrupted_state", ["lost", "cancelled"])
+def test_interrupted_batch_keeps_completed_results_and_retries_only_lost_work(
+    tmp_path: Path,
+    interrupted_state: str,
+) -> None:
+    workspace = Workspace("interruption", tmp_path / "projects")
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    for voice in ("first", "second"):
+        (sources / f"{voice}.pt").write_bytes(voice.encode())
+    voice_root = tmp_path / "voices"
+    import_qwen_voice_assets(prompt_source_dir=sources, voice_root=voice_root)
+    inventory = voice_root / "voice_profiles.json"
+    fixture = KaggleFixture()
+    service = KaggleJobs(workspace, inventory, fixture)
+    segments = [
+        Segment(
+            segment_id=voice,
+            speaker=voice,
+            text="Original test sentence.",
+            voice_id=voice,
+            voice_sha256="",
+        )
+        for voice in ("first", "second")
+    ]
+    job = service._prepare("validation", segments, batch_size=1)
+    service.authorize(job.job_id)
+    assert service.step(job.job_id).state == "uploading"
+    assert service.step(job.job_id).state == "queued"
+    service.set_paused(job.job_id, True)
+    checkpoint = service.step(job.job_id)
+    assert checkpoint.state == "paused"
+    assert checkpoint.segment_states == {"first": "completed", "second": "pending"}
+    original = Path(checkpoint.imported["first"]).read_bytes()
+    assert len(fixture.executions) == 1
+
+    reopened = KaggleJobs(workspace, inventory, fixture)
+    assert reopened.step(job.job_id).state == "paused"
+    reopened.set_paused(job.job_id, False)
+    assert reopened.step(job.job_id).state == "queued"
+    fixture.cancel = interrupted_state == "cancelled"
+    fixture.execution_error = interrupted_state == "lost"
+    terminal = reopened.step(job.job_id)
+    assert terminal.state == "partially_completed"
+    assert terminal.segment_states == {
+        "first": "completed",
+        "second": interrupted_state,
+    }
+    fixture.cancel = False
+    fixture.execution_error = False
+    retry = reopened.retry(job.job_id)
+    [only] = retry.batches[0].manifest.segments
+    assert only.segment_id == "second" and only.output_id == segments[1].output_id
+    reopened.authorize(retry.job_id)
+    assert _finish(reopened, retry.job_id).state == "complete"
+    assert Path(checkpoint.imported["first"]).read_bytes() == original
+
+
+def test_model_replacement_keeps_the_previous_binding_until_ready(
+    tmp_path: Path,
+) -> None:
+    from tts.kaggle.models import ModelResources
+
+    class Provisioner:
+        def __init__(self) -> None:
+            self.executions = {}
+            self.ready = False
+
+        def preflight(self) -> dict:
+            return {"account": "test-owner"}
+
+        def submit(self, folder: Path, ref: str) -> int:
+            metadata = json.loads((folder / "kernel-metadata.json").read_bytes())
+            assert metadata["id"] == ref and metadata["is_private"]
+            assert not metadata["enable_gpu"] and not metadata["dataset_sources"]
+            self.executions[ref + "/1"] = hashlib.sha256(
+                (folder / "worker.py").read_bytes()
+            ).hexdigest()
+            return 1
+
+        def verify_kernel(
+            self, ref: str, source_sha256: str, *, enable_gpu: bool
+        ) -> None:
+            assert not enable_gpu and self.executions[ref] == source_sha256
+
+        def status(self, ref: str) -> dict:
+            assert ref in self.executions
+            return {"state": "complete" if self.ready else "running", "error": None}
+
+        def model_manifest(self, ref: str) -> dict:
+            assert ref in self.executions
+            spec = model_spec("qwen")
+            return {
+                **spec,
+                "files": {
+                    (Path("weights") / source["destination"] / name).as_posix(): {
+                        "sha256": "a" * 64,
+                        "bytes": 1,
+                    }
+                    for source in spec["sources"]
+                    for name in source["files"]
+                },
+            }
+
+    remote = Provisioner()
+    resources = ModelResources(tmp_path / "voice_profiles.json", remote)
+    assert resources.provision("qwen").binding is None
+    remote.ready = True
+    initial = resources.poll("qwen")
+    assert initial.state == "ready" and initial.binding
+    assert resources.provision("qwen").binding == initial.binding
+    assert len(remote.executions) == 1
+
+    remote.ready = False
+    pending = resources.provision("qwen", replace=True)
+    assert pending.binding == initial.binding and pending.base != initial.base
+    assert resources.poll("qwen").binding == initial.binding
+    remote.ready = True
+    replacement = resources.poll("qwen")
+    assert replacement.binding.base != initial.binding.base
+    assert replacement.binding.sha256 == initial.binding.sha256
+    assert len(remote.executions) == 2
